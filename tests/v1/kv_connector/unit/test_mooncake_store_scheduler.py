@@ -53,6 +53,7 @@ def _make_bare_scheduler(
     scheduler.save_decode_cache = save_decode_cache
     scheduler.enable_kv_events = False
     scheduler.lookup_async = False
+    scheduler._prefill_lookup_metrics = False
     scheduler.enable_lookup = True
     scheduler._block_size = 16
     scheduler._hash_block_size = hash_block_size
@@ -307,6 +308,7 @@ def _make_qsa_hybrid_cache_config():
 def test_scheduler_projects_nonprefix_groups_and_mamba_ids():
     vllm_config = SimpleNamespace(
         speculative_config=None,
+        observability_config=SimpleNamespace(enable_prefill_batching_metrics=False),
         kv_transfer_config=SimpleNamespace(
             kv_role="kv_both", kv_connector_extra_config={}
         ),
@@ -940,6 +942,8 @@ class _StubLookupClient:
         num_tokens: int,
         block_hashes: list[bytes],
         non_block: bool = False,
+        *,
+        record_timing: bool = False,
     ) -> MooncakeLookupResult:
         self.num_tokens.append(num_tokens)
         return MooncakeLookupResult(self._hit_tokens)
@@ -1006,7 +1010,10 @@ def test_deferred_lookup_reuses_no_load_result(hit_tokens):
     scheduler.load_async = True
     scheduler.client = _StubLookupClient(hit_tokens)
     request = SimpleNamespace(
-        request_id="req-0", num_tokens=64, block_hashes=[b"h0", b"h1"]
+        request_id="req-0",
+        max_cache_hit_length=None,
+        num_tokens=64,
+        block_hashes=[b"h0", b"h1"],
     )
 
     for local_tokens in [32, 48, 32]:
@@ -1015,19 +1022,24 @@ def test_deferred_lookup_reuses_no_load_result(hit_tokens):
     assert not scheduler.load_specs
 
 
-@pytest.mark.parametrize("change", ["length", "hash"])
+@pytest.mark.parametrize("change", ["length", "hash", "capture_limit"])
 def test_deferred_lookup_invalidates_changed_input(change):
     scheduler = _make_bare_scheduler()
     scheduler.load_async = True
     scheduler.client = _StubLookupClient(0)
     request = SimpleNamespace(
-        request_id="req-0", num_tokens=64, block_hashes=[b"h0", b"h1"]
+        request_id="req-0",
+        max_cache_hit_length=None,
+        num_tokens=64,
+        block_hashes=[b"h0", b"h1"],
     )
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     if change == "length":
         request.num_tokens += 1
-    else:
+    elif change == "hash":
         request.block_hashes[0] = b"different-prefix"
+    else:
+        request.max_cache_hit_length = 32
     scheduler.client._hit_tokens = 16
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
@@ -1039,7 +1051,9 @@ def test_deferred_lookup_rechecks_miss_after_local_eviction():
     scheduler = _make_bare_scheduler()
     scheduler.load_async = True
     scheduler.client = _StubLookupClient(0)
-    request = SimpleNamespace(request_id="req-0", num_tokens=64, block_hashes=[])
+    request = SimpleNamespace(
+        request_id="req-0", max_cache_hit_length=None, num_tokens=64, block_hashes=[]
+    )
     assert scheduler.get_num_new_matched_tokens(request, 32) == (0, False)
     scheduler.client._hit_tokens = 32
 
@@ -1052,7 +1066,9 @@ def test_deferred_lookup_rechecks_remote_hit_after_local_eviction():
     scheduler = _make_bare_scheduler()
     scheduler.load_async = True
     scheduler.client = _StubLookupClient(32)
-    request = SimpleNamespace(request_id="req-0", num_tokens=64, block_hashes=[])
+    request = SimpleNamespace(
+        request_id="req-0", max_cache_hit_length=None, num_tokens=64, block_hashes=[]
+    )
     assert scheduler.get_num_new_matched_tokens(request, 32) == (0, False)
     scheduler.client._hit_tokens = 0  # The remote keys were also evicted.
 
@@ -1067,7 +1083,9 @@ def test_deferred_lookup_cleared_on_lifecycle_transition(cleanup):
     scheduler.load_async = True
     scheduler.client = MagicMock()
     scheduler.client.lookup.return_value = MooncakeLookupResult(0)
-    request = SimpleNamespace(request_id="req-0", num_tokens=64, block_hashes=[])
+    request = SimpleNamespace(
+        request_id="req-0", max_cache_hit_length=None, num_tokens=64, block_hashes=[]
+    )
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
 
     if cleanup == "admit":
@@ -1093,7 +1111,9 @@ def test_deferred_lookup_waits_for_async_completion():
     scheduler.lookup_async = True
     scheduler.client = MagicMock()
     scheduler.client.lookup.side_effect = [None, MooncakeLookupResult(0)]
-    request = SimpleNamespace(request_id="req-0", num_tokens=64, block_hashes=[])
+    request = SimpleNamespace(
+        request_id="req-0", max_cache_hit_length=None, num_tokens=64, block_hashes=[]
+    )
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
@@ -1151,7 +1171,10 @@ def test_deferred_lookup_reuses_full_local_partial_hit(hit_tokens):
     store.load_async = True
     store.client = _StubLookupClient(hit_tokens)
     request = SimpleNamespace(
-        request_id="req-0", num_tokens=64, block_hashes=[b"h0", b"h1"]
+        request_id="req-0",
+        max_cache_hit_length=None,
+        num_tokens=64,
+        block_hashes=[b"h0", b"h1"],
     )
 
     for local_tokens in [24, 28, 24]:
@@ -1170,7 +1193,9 @@ def test_deferred_lookup_refreshes_when_only_partial_local_hit_shrinks(
     store = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
     store.load_async = True
     store.client = _StubLookupClient(24)
-    request = SimpleNamespace(request_id="req-0", num_tokens=64, block_hashes=[])
+    request = SimpleNamespace(
+        request_id="req-0", max_cache_hit_length=None, num_tokens=64, block_hashes=[]
+    )
     assert store.get_num_new_matched_tokens(request, 16, num_local_tokens=24) == (
         0,
         False,
@@ -1193,7 +1218,9 @@ def test_partial_local_no_load_clears_previous_remote_plan():
     store = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
     store.load_async = True
     store.client = _StubLookupClient(28)
-    request = SimpleNamespace(request_id="req-0", num_tokens=64, block_hashes=[])
+    request = SimpleNamespace(
+        request_id="req-0", max_cache_hit_length=None, num_tokens=64, block_hashes=[]
+    )
     assert store.get_num_new_matched_tokens(request, 16, num_local_tokens=24) == (
         12,
         True,
@@ -1227,7 +1254,9 @@ def test_multi_connector_partial_hit_reuse_preserves_other_connectors():
     multi = object.__new__(MultiConnector)
     multi._connectors = [connector, fallback]
     multi._requests_to_connector = {}
-    request = SimpleNamespace(request_id="req-0", num_tokens=64, block_hashes=[])
+    request = SimpleNamespace(
+        request_id="req-0", max_cache_hit_length=None, num_tokens=64, block_hashes=[]
+    )
 
     for _ in range(2):
         assert multi.get_num_new_matched_tokens_with_local_hit(
@@ -2105,3 +2134,31 @@ def test_capture_lookup_stops_at_tq_route_boundary(limit, hit, lookup_tokens):
         assert scheduler.load_specs["req-0"].kvpool_cached_tokens == hit
     else:
         assert not scheduler.load_specs
+
+
+@pytest.mark.parametrize("next_limit", [0, 16, 48, None])
+def test_deferred_lookup_invalidates_changed_capture_boundary(next_limit):
+    scheduler = _make_bare_scheduler()
+    scheduler.load_async = True
+    scheduler.client = _StubLookupClient(0)
+    request = SimpleNamespace(
+        request_id="req-0",
+        num_tokens=64,
+        max_cache_hit_length=32,
+        block_hashes=[b"h0", b"h1", b"h2", b"h3"],
+    )
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert scheduler.client.num_tokens == [33]
+
+    request.max_cache_hit_length = next_limit
+    scheduler.client._hit_tokens = 16
+    result = scheduler.get_num_new_matched_tokens(request, 0)
+    if next_limit == 0:
+        assert result == (0, False)
+        assert not scheduler._deferred_lookups
+        assert scheduler.client.num_tokens == [33]
+    else:
+        assert result == (16, True)
+        expected_tokens = 64 if next_limit is None else next_limit + 1
+        assert scheduler.client.num_tokens == [33, expected_tokens]
