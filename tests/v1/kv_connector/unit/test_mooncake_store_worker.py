@@ -2211,7 +2211,7 @@ def test_recv_thread_logs_tier_summary_when_enabled(monkeypatch, caplog_vllm):
     caplog_vllm.set_level(logging.INFO, logger=worker.logger.name)
 
     store = MagicMock()
-    store.batch_get_into_multi_buffers.return_value = [256, 256, -10]
+    store.batch_get_into_multi_buffers.return_value = [256, 256, -1]
     thread = _make_store_recving_thread(store, disk_offload_buffer_budget_bytes=None)
 
     req = _make_load_req(
@@ -2254,7 +2254,7 @@ def test_recv_thread_logs_tier_summary_when_enabled(monkeypatch, caplog_vllm):
 def test_recv_thread_records_partial_failure_metrics(monkeypatch):
     monkeypatch.delenv("VLLM_MOONCAKE_STORE_TIER_LOG", raising=False)
     store = MagicMock()
-    store.batch_get_into_multi_buffers.return_value = [256, -10]
+    store.batch_get_into_multi_buffers.return_value = [256, -1]
     thread = _make_store_recving_thread(store, disk_offload_buffer_budget_bytes=None)
     stats = MooncakeStoreConnectorStats()
     thread._record_operation_cb = stats.record_operation
@@ -2351,7 +2351,7 @@ def test_recv_thread_splits_disk_offload_loads_by_budget():
 
 def test_recv_thread_stops_after_first_failing_disk_offload_sub_batch():
     store = MagicMock()
-    store.batch_get_into_multi_buffers.return_value = [-10, -10]
+    store.batch_get_into_multi_buffers.return_value = [-1, -1]
     thread = _make_store_recving_thread(
         store,
         disk_offload_buffer_budget_bytes=_DISK_OFFLOAD_BUDGET_FOR_SPLIT,
@@ -2366,7 +2366,103 @@ def test_recv_thread_stops_after_first_failing_disk_offload_sub_batch():
     thread._handle_request(req)
 
     assert store.batch_get_into_multi_buffers.call_count == 1
+    # Later sub-batches were never loaded either.
+    assert thread.get_and_clear_block_ids_with_load_errors() == {0, 1, 2}
+
+
+@pytest.mark.parametrize("is_hma_required", [False, True])
+def test_recv_thread_retries_buffer_pressure_without_completing_request(
+    monkeypatch, is_hma_required
+):
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.side_effect = [[256, -10], [-10], [256]]
+    thread = _make_store_recving_thread(store, is_hma_required=is_hma_required)
+    waits = []
+
+    def wait(delay):
+        assert thread.get_and_clear_finished_requests() == set()
+        assert thread.get_and_clear_failed_requests() == set()
+        assert thread.get_and_clear_block_ids_with_load_errors() == set()
+        waits.append(delay)
+
+    monkeypatch.setattr(worker.time, "sleep", wait)
+    thread._handle_request(_make_load_req("req-a", [b"h0", b"h1"], token_len=32))
+
+    calls = store.batch_get_into_multi_buffers.call_args_list
+    assert len(calls) == 3
+    assert calls[1].args == tuple([values[1]] for values in calls[0].args)
+    assert calls[2].args == calls[1].args
+    assert len(waits) == 2
+    assert thread.get_and_clear_finished_requests() == {"req-a"}
+    assert thread.get_and_clear_failed_requests() == set()
+    assert thread.get_and_clear_block_ids_with_load_errors() == set()
+
+
+@pytest.mark.parametrize("is_hma_required", [False, True])
+def test_recv_thread_buffer_pressure_deadline_reports_failure(
+    monkeypatch, is_hma_required
+):
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [-10, -10]
+    thread = _make_store_recving_thread(store, is_hma_required=is_hma_required)
+    now = [0.0]
+    monkeypatch.setenv("VLLM_MOONCAKE_RESTORE_RETRY_TIMEOUT", "0.015")
+    monkeypatch.setattr(worker.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        worker.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay)
+    )
+    monkeypatch.setattr(worker.random, "uniform", lambda low, high: high)
+
+    thread._handle_request(_make_load_req("req-a", [b"h0", b"h1"], token_len=32))
+
+    assert now[0] == pytest.approx(0.015)
+    assert store.batch_get_into_multi_buffers.call_count == 2
+    assert thread.get_and_clear_finished_requests() == {"req-a"}
+    assert thread.get_and_clear_failed_requests() == (
+        {"req-a"} if is_hma_required else set()
+    )
+    assert thread.get_and_clear_block_ids_with_load_errors() == (
+        set() if is_hma_required else {0, 1}
+    )
+
+
+def test_recv_thread_does_not_retry_permanent_errors(monkeypatch):
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [-10, -1]
+    thread = _make_store_recving_thread(store)
+    sleep = MagicMock()
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+
+    thread._handle_request(_make_load_req("req-a", [b"h0", b"h1"], token_len=32))
+
+    store.batch_get_into_multi_buffers.assert_called_once()
+    sleep.assert_not_called()
     assert thread.get_and_clear_block_ids_with_load_errors() == {0, 1}
+
+
+def test_recv_thread_exception_invalidates_unattempted_sub_batches():
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.side_effect = RuntimeError("connection lost")
+    thread = _make_store_recving_thread(
+        store, disk_offload_buffer_budget_bytes=_DISK_OFFLOAD_BUDGET_FOR_SPLIT
+    )
+
+    thread._handle_request(_make_load_req("req-a", [b"a0", b"a1", b"a2"], token_len=48))
+
+    store.batch_get_into_multi_buffers.assert_called_once()
+    assert thread.get_and_clear_block_ids_with_load_errors() == {0, 1, 2}
+
+
+def test_recv_thread_zero_retry_timeout_makes_one_attempt(monkeypatch):
+    monkeypatch.setattr(worker.envs, "VLLM_MOONCAKE_RESTORE_RETRY_TIMEOUT", 0)
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [-10]
+    thread = _make_store_recving_thread(store)
+
+    thread._handle_request(_make_load_req("req-a", [b"a0"], token_len=16))
+
+    store.batch_get_into_multi_buffers.assert_called_once()
+    assert thread.get_and_clear_block_ids_with_load_errors() == {0}
 
 
 def test_recv_thread_skips_split_when_budget_holds_all_keys():

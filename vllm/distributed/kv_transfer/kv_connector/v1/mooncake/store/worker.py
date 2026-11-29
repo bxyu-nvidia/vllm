@@ -14,6 +14,7 @@ import dataclasses
 import math
 import os
 import queue
+import random
 import socket
 import threading
 import time
@@ -141,6 +142,9 @@ def _make_mooncake_group_id(metadata: KeyMetadata, chunk_hash: str) -> str:
 
 # Mirrors FileStorageConfig::local_buffer_size in Mooncake C++.
 DEFAULT_MOONCAKE_DISK_STAGING_BUFFER_BYTES = 1280 * 1024 * 1024
+
+# Mooncake ErrorCode::BUFFER_OVERFLOW: temporary owner staging pressure.
+_MOONCAKE_BUFFER_OVERFLOW = -10
 
 # Mirrors DirectIO alignment in Mooncake's AllocateBatch.
 _DIRECT_IO_ALIGNMENT = 4096
@@ -1126,6 +1130,42 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             self._invalid_block_ids.clear()
         return invalid_block_ids
 
+    def _get_with_restore_retries(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        deadline: float,
+    ) -> list[int]:
+        results = [_MOONCAKE_BUFFER_OVERFLOW] * len(keys)
+        pending = list(range(len(keys)))
+        delay = 0.01
+        while pending:
+            values = self.store.batch_get_into_multi_buffers(
+                [keys[i] for i in pending],
+                [addrs[i] for i in pending],
+                [sizes[i] for i in pending],
+            )
+            for i, value in zip(pending, values, strict=True):
+                results[i] = value
+            # Do not delay permanent errors or reload keys already transferred.
+            if any(
+                value < 0 and value != _MOONCAKE_BUFFER_OVERFLOW for value in values
+            ):
+                break
+            pending = [i for i in pending if results[i] == _MOONCAKE_BUFFER_OVERFLOW]
+            remaining = deadline - time.monotonic()
+            if not pending or remaining <= 0:
+                break
+            logger.debug(
+                "Retrying %d Mooncake restores after buffer pressure", len(pending)
+            )
+            time.sleep(min(remaining, random.uniform(delay / 2, delay)))
+            if time.monotonic() >= deadline:
+                break
+            delay = min(delay * 2, 0.2)
+        return results
+
     def _handle_request(self, req_meta: ReqMeta):
         token_len = req_meta.load_spec.token_len  # type: ignore[union-attr]
         req_id = req_meta.req_id
@@ -1265,23 +1305,30 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         current_batch_keys: list[str] = key_list_c
         current_batch_block_ids: list[int] = block_id_list_c
         batch_bytes = 0
+        restore_deadline = time.monotonic() + max(
+            0.0, envs.VLLM_MOONCAKE_RESTORE_RETRY_TIMEOUT
+        )
         try:
-            for (
+            for batch_index, (
                 batch_keys,
                 batch_addrs,
                 batch_sizes,
                 batch_block_ids,
-            ) in load_batches:
+            ) in enumerate(load_batches):
                 current_batch_keys = batch_keys
-                current_batch_block_ids = batch_block_ids
+                current_batch_block_ids = [
+                    block_id
+                    for pending_batch in load_batches[batch_index:]
+                    for block_id in pending_batch[3]
+                ]
                 batch_bytes = _sum_batch_bytes(batch_sizes)
                 tiers_by_key: dict[str, str] | None = None
                 if envs.VLLM_MOONCAKE_STORE_TIER_LOG:
                     tiers_by_key = _get_replica_tiers_by_key(self.store, batch_keys)
                 # Reset so the recorded RPC duration excludes tier lookup.
                 load_get_start = time.perf_counter()
-                res = self.store.batch_get_into_multi_buffers(
-                    batch_keys, batch_addrs, batch_sizes
+                res = self._get_with_restore_retries(
+                    batch_keys, batch_addrs, batch_sizes, restore_deadline
                 )
                 if tiers_by_key is not None:
                     _log_mooncake_load_tier_summary(
@@ -1303,8 +1350,14 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     num_failed_keys=len(failed),
                 )
                 if failed:
+                    unloaded_blocks = [
+                        block_id
+                        for later_batch in load_batches[batch_index + 1 :]
+                        for block_id in later_batch[3]
+                    ]
                     self._report_load_error(
-                        req_id, [block_id for _, _, block_id in failed]
+                        req_id,
+                        [block_id for _, _, block_id in failed] + unloaded_blocks,
                     )
                     logger.warning(
                         "Failed to get %d Mooncake keys from sub-batch "
