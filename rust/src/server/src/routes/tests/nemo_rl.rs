@@ -570,17 +570,24 @@ async fn capture_prompt_too_long_returns_normal_400_and_keeps_serving() {
     let (state, engine_task) =
         test_admin_state_with_ready_and_engine_script(default_ready_response(), |dealer, push| {
             boxed_test_future(async move {
-                for (length_error, finish) in [
-                    (Some((16, 16)), EngineCoreFinishReason::Error),
-                    (Some((16, 17)), EngineCoreFinishReason::Error),
-                    (None, EngineCoreFinishReason::Error),
-                    (None, EngineCoreFinishReason::Stop),
+                for (length_error, finish, missing_parent) in [
+                    (Some((16, 16)), EngineCoreFinishReason::Error, false),
+                    (Some((16, 17)), EngineCoreFinishReason::Error, false),
+                    (None, EngineCoreFinishReason::Error, true),
+                    (None, EngineCoreFinishReason::Error, false),
+                    (None, EngineCoreFinishReason::Stop, false),
                 ] {
                     let add = recv_engine_message(dealer).await;
                     assert_eq!(add[0].as_ref(), &[0]);
                     let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
                     let mut output = request_output(&request.request_id, vec![], Some(finish));
                     output.prompt_length_error = length_error;
+                    if missing_parent {
+                        output.stop_reason =
+                            Some(vllm_engine_core_client::protocol::output::StopReason::Text(
+                                "capture_parent_missing".into(),
+                            ));
+                    }
                     send_outputs(
                         push,
                         RequestBatchOutputs {
@@ -602,6 +609,7 @@ async fn capture_prompt_too_long_returns_normal_400_and_keeps_serving() {
         StatusCode::BAD_REQUEST,
         StatusCode::BAD_REQUEST,
         StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::INTERNAL_SERVER_ERROR,
         StatusCode::OK,
     ]
     .into_iter()
@@ -612,7 +620,7 @@ async fn capture_prompt_too_long_returns_normal_400_and_keeps_serving() {
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 1,
         });
-        if index < 3 {
+        if index < 4 {
             body["nemo_rl_capture"] = json!({
                 "version": 1, "admission": {"prev_len": 0},
                 "weight_version": 0, "phase": "prefill",
@@ -631,7 +639,19 @@ async fn capture_prompt_too_long_returns_normal_400_and_keeps_serving() {
             .await
             .unwrap();
         let status = response.status();
+        if index == 2 {
+            assert_eq!(
+                response.headers()["x-vllm-capture-error"],
+                "capture_parent_missing"
+            );
+        } else {
+            assert!(!response.headers().contains_key("x-vllm-capture-error"));
+        }
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        if index == 2 {
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["error"]["code"], "capture_parent_missing");
+        }
         assert_eq!(
             status,
             expected_status,

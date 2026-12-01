@@ -25,6 +25,12 @@ class VLLMServerError(VLLMError):
     """Base class for errors caused by the server (5xx)."""
 
 
+class CaptureParentMissingError(VLLMServerError):
+    """Capture preparation rejected a request because its parent rows are gone."""
+
+    code = "capture_parent_missing"
+
+
 class VLLMValidationError(VLLMClientError):
     """vLLM-specific validation error for request validation failures.
 

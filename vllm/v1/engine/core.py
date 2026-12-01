@@ -32,7 +32,7 @@ from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
 from vllm.envs import enable_envs_cache
-from vllm.exceptions import PromptTooLongError
+from vllm.exceptions import CaptureParentMissingError, PromptTooLongError
 from vllm.logger import configure_logging, init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
 from vllm.lora.request import LoRARequest
@@ -2255,6 +2255,30 @@ class EngineCoreProc(EngineCore):
         from the add request preprocessing in the input socket processing thread.
         """
         error = sys.exception()
+        if isinstance(error, CaptureParentMissingError):
+            logger.warning(
+                "Capture parent missing before scheduling request %s: %s",
+                request.request_id,
+                error,
+            )
+            self.output_queue.put_nowait(
+                (
+                    request.client_index,
+                    EngineCoreOutputs(
+                        engine_index=self.engine_index,
+                        finished_requests={request.request_id},
+                        outputs=[
+                            EngineCoreOutput(
+                                request_id=request.request_id,
+                                new_token_ids=[],
+                                finish_reason=FinishReason.ERROR,
+                                stop_reason=CaptureParentMissingError.code,
+                            )
+                        ],
+                    ),
+                )
+            )
+            return
         if isinstance(error, PromptTooLongError):
             logger.info("Rejected request %s: %s", request.request_id, error)
             self.output_queue.put_nowait(

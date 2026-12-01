@@ -11,6 +11,7 @@ import pytest
 import torch.cuda
 
 from vllm import LLM, SamplingParams
+from vllm.exceptions import CaptureParentMissingError
 from vllm.platforms import current_platform
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.capture_runtime import EngineCapture
@@ -69,7 +70,7 @@ def test_preprocess_error_handling(monkeypatch: pytest.MonkeyPatch):
     assert outputs[0].outputs[0].finish_reason in ("stop", "length")
 
 
-@pytest.mark.parametrize("aligned_len", [4, 5, None])
+@pytest.mark.parametrize("aligned_len", [4, 5, None, "missing_parent"])
 def test_capture_prompt_rejection_cleans_up_and_keeps_engine_usable(aligned_len):
     """Reject aligned overflow without scheduling it or poisoning capture."""
     runtime = EngineCapture()
@@ -86,6 +87,8 @@ def test_capture_prompt_rejection_cleans_up_and_keeps_engine_usable(aligned_len)
     async def align(request):
         if request.request_id == "good":
             request.prompt_token_ids = [1, 2, 3]
+        elif aligned_len == "missing_parent":
+            raise CaptureParentMissingError("rollout=r1 parent=c1")
         elif aligned_len is None:
             raise RuntimeError("storage unavailable")
         else:
@@ -128,7 +131,10 @@ def test_capture_prompt_rejection_cleans_up_and_keeps_engine_usable(aligned_len)
         assert set(batch.finished_requests) == {"bad"}
         output = batch.outputs[0]
         assert output.finish_reason == FinishReason.ERROR
-        expected = None if aligned_len is None else (4, aligned_len)
+        expected = (4, aligned_len) if isinstance(aligned_len, int) else None
+        assert output.stop_reason == (
+            "capture_parent_missing" if aligned_len == "missing_parent" else None
+        )
         assert output.prompt_length_error == expected
         assert (
             msgspec.msgpack.decode(

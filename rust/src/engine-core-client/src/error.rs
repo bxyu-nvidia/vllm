@@ -88,6 +88,8 @@ pub enum Error {
          but the prompt contains {prompt_len} input tokens"
     )]
     PromptTooLong { max_model_len: u32, prompt_len: u32 },
+    #[error("capture parent is missing; request rejected before scheduling")]
+    CaptureParentMissing,
     #[error("profiling session is already active")]
     ProfileAlreadyActive,
     #[error("utility call `{method}` failed (call_id={call_id}): {message}")]

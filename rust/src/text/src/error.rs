@@ -22,6 +22,8 @@ pub enum Error {
          but the prompt contains {prompt_len} input tokens"
     )]
     PromptTooLong { max_model_len: u32, prompt_len: u32 },
+    #[error("capture parent is missing; request rejected before scheduling")]
+    CaptureParentMissing,
     #[error(transparent)]
     Logprobs(#[from] LogprobsError),
     #[error(transparent)]
@@ -86,6 +88,9 @@ impl Error {
 impl From<LlmError> for Error {
     fn from(error: LlmError) -> Self {
         match error {
+            LlmError::EngineCoreClient(EngineCoreError::CaptureParentMissing) => {
+                Self::CaptureParentMissing
+            }
             LlmError::EngineCoreClient(EngineCoreError::PromptTooLong {
                 max_model_len,
                 prompt_len,
