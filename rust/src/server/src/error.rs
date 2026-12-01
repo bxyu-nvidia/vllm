@@ -26,6 +26,8 @@ pub enum ApiError {
     Conflict { message: String },
     /// An unexpected internal failure happened before streaming started.
     ServerError { message: String },
+    /// The engine rejected capture preparation before any model execution.
+    CaptureParentMissing,
 }
 
 impl ApiError {
@@ -35,7 +37,9 @@ impl ApiError {
             Self::InvalidRequest { .. } => StatusCode::BAD_REQUEST,
             Self::ModelNotFound { .. } => StatusCode::NOT_FOUND,
             Self::Conflict { .. } => StatusCode::CONFLICT,
-            Self::ServerError { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::ServerError { .. } | Self::CaptureParentMissing => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             Self::JsonParseError { .. } => StatusCode::BAD_REQUEST,
         }
     }
@@ -55,6 +59,12 @@ impl ApiError {
                 error_type: "invalid_request_error".to_string(),
                 param: Some("model".to_string()),
                 code: Some("model_not_found".to_string()),
+            },
+            Self::CaptureParentMissing => ErrorDetail {
+                message: "Capture parent is missing; the rollout attempt cannot continue".into(),
+                error_type: "server_error".into(),
+                param: None,
+                code: Some("capture_parent_missing".into()),
             },
             Self::ServerError { message } => ErrorDetail {
                 message: message.clone(),
@@ -88,7 +98,14 @@ impl From<JsonRejection> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status_code(), Json(self.to_error_response())).into_response()
+        let mut response = (self.status_code(), Json(self.to_error_response())).into_response();
+        if matches!(self, Self::CaptureParentMissing) {
+            response.headers_mut().insert(
+                "x-vllm-capture-error",
+                "capture_parent_missing".parse().unwrap(),
+            );
+        }
+        response
     }
 }
 
@@ -96,6 +113,9 @@ impl IntoResponse for ApiError {
 /// the client's fault and map to HTTP 400, mirroring the Python frontend.
 /// Everything else stays an internal 500.
 pub fn text_submit_error(context: &'static str, error: vllm_text::Error) -> ApiError {
+    if matches!(error, vllm_text::Error::CaptureParentMissing) {
+        return ApiError::CaptureParentMissing;
+    }
     if error.is_request_validation_error() {
         return invalid_request!("{error}");
     }
@@ -105,6 +125,12 @@ pub fn text_submit_error(context: &'static str, error: vllm_text::Error) -> ApiE
 /// Like [`text_submit_error`], for the chat pipeline (which both wraps the
 /// text errors and raises its own prompt-length variant).
 pub fn chat_submit_error(context: &'static str, error: vllm_chat::Error) -> ApiError {
+    if matches!(
+        error,
+        vllm_chat::Error::Text(vllm_text::Error::CaptureParentMissing)
+    ) {
+        return ApiError::CaptureParentMissing;
+    }
     if error.is_request_validation_error() {
         return invalid_request!("{error}");
     }

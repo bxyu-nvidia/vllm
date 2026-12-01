@@ -245,6 +245,7 @@ if TYPE_CHECKING:
     VLLM_MOONCAKE_STORE_TIER_LOG: bool = False
     VLLM_MOONCAKE_LOAD_RECV_THREADS: int = 1
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
+    VLLM_MOONCAKE_RESTORE_RETRY_TIMEOUT: float = 30.0
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
     MOONCAKE_REQUESTER_LOCAL_HOSTNAME: str | None = None
     VLLM_MAX_TOKENS_PER_EXPERT_FP4_MOE: int = 163840
@@ -1786,16 +1787,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "8998")
     ),
     # Opt-in Mamba hash-removal summaries.
-    "VLLM_MAMBA_CACHE_TRACE": lambda: os.getenv("VLLM_MAMBA_CACHE_TRACE", "0").lower()
-    in ("1", "true"),
+    "VLLM_MAMBA_CACHE_TRACE": lambda: (
+        os.getenv("VLLM_MAMBA_CACHE_TRACE", "0").lower() in ("1", "true")
+    ),
     # Evict a reused GPU Mamba state after its first direct hash boundary
     # completes, unless that prefix/group has completed two direct uses in
     # this engine since the last cache reset (even with the same child hash).
     # Active references remain pinned; Mooncake is unaffected.
-    "VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT": lambda: os.getenv(
-        "VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT", "0"
-    ).lower()
-    in ("1", "true"),
+    "VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT": lambda: (
+        os.getenv("VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT", "0").lower() in ("1", "true")
+    ),
     # Log per-batch memory/disk tier breakdown on external GETs.
     "VLLM_MOONCAKE_STORE_TIER_LOG": lambda: (
         os.getenv("VLLM_MOONCAKE_STORE_TIER_LOG", "False").lower() in ("true", "1")
@@ -1811,6 +1812,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fraction of the owner's DirectIO staging buffer to fill per GET batch.
     "VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO": lambda: float(
         os.getenv("VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO", "0.9")
+    ),
+    # Retry temporary SSD staging exhaustion within this per-request deadline.
+    # Zero disables retries. An in-flight native GET retains its own timeout.
+    "VLLM_MOONCAKE_RESTORE_RETRY_TIMEOUT": lambda: float(
+        os.getenv("VLLM_MOONCAKE_RESTORE_RETRY_TIMEOUT", "30.0")
     ),
     # Pin this rank to a specific owner segment ("host:port").
     "MOONCAKE_PREFERRED_SEGMENT": lambda: os.getenv("MOONCAKE_PREFERRED_SEGMENT"),

@@ -806,6 +806,7 @@ def test_get_num_new_matched_tokens_async_defers_then_reports():
 
     block_size = sched._block_size
     request = MagicMock()
+    request.max_cache_hit_length = None
     request.request_id = "r1"
     request.num_tokens = 4 * block_size
     request.block_hashes = []
@@ -930,95 +931,51 @@ def test_reset_cache_scheduler_role_clears_local_state():
     assert conn._kv_cache_events is None
 
 
-def test_lookup_key_server_reset_drains_send_queue_before_remove_all():
-    """LookupKeyServer RESET handler must drain the send thread's
-    request_queue BEFORE calling store.remove_all -- otherwise stale
-    puts that were already in flight when the caller paused generation
-    can land on the master AFTER remove_all and silently repopulate it
-    with KV hashed against the previous-policy weights.
-    """
-    # Exercise the handler logic directly with mocks for the send thread
-    # and store. We assert (a) join() is called, (b) remove_all is called,
-    # and (c) join() comes BEFORE remove_all in the call order. The full
-    # LookupKeyServer is heavy (binds a real ZMQ REP socket), so we drive
-    # just the dispatch branch here via a stub equivalent.
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store import (
-        protocol,
-    )
+@pytest.mark.parametrize("has_sender", [False, True])
+@pytest.mark.parametrize("failure", [None, "routes", "remove", "negative_status"])
+def test_store_reset_drains_kv_and_routes_before_invalidation(has_sender, failure):
+    # Call the real reset method: a late route put must not repopulate a reset
+    # namespace, and failure must not be reported as a successful invalidation.
+    instance = object.__new__(worker.MooncakeStoreWorker)
+    events = []
 
-    call_order: list[str] = []
+    def step(name):
+        def call(*args, **kwargs):
+            events.append(name)
+            if failure == name:
+                raise RuntimeError("injected " + name)
+            return -1 if failure == "negative_status" and name == "remove" else 0
 
-    fake_send_queue = MagicMock()
-    fake_send_queue.join.side_effect = lambda: call_order.append("join")
+        return call
 
-    fake_store = MagicMock()
-    fake_store.remove_all.side_effect = lambda force: call_order.append(
-        f"remove_all(force={force})"
-    )
-
-    fake_send_thread = MagicMock()
-    fake_send_thread.request_queue = fake_send_queue
-
-    fake_store_worker = MagicMock()
-    fake_store_worker.kv_send_thread = fake_send_thread
-    fake_store_worker.store = fake_store
-
-    fake_socket = MagicMock()
-    sent: list[bytes] = []
-    fake_socket.send.side_effect = lambda frame: sent.append(frame)
-
-    # Mirror the body of LookupKeyServer.process_request RESET_MSG branch.
-    # Keeping this inline (instead of importing the closure) keeps the
-    # test independent of the live thread lifecycle.
-    msg_type = protocol.RESET_MSG
-    if msg_type == protocol.RESET_MSG:
-        try:
-            if fake_store_worker.kv_send_thread is not None:
-                fake_store_worker.kv_send_thread.request_queue.join()
-            fake_store_worker.store.remove_all(force=True)
-            fake_socket.send(protocol.RESP_OK)
-        except Exception:
-            fake_socket.send(protocol.RESP_ERR)
-
-    # Drain must happen before remove_all.
-    assert call_order == ["join", "remove_all(force=True)"]
-    # Worker reported success.
-    assert sent == [protocol.RESP_OK]
-
-
-def test_lookup_key_server_reset_skips_drain_when_no_send_thread():
-    """When the worker has no send thread (e.g. consumer-only role
-    configurations), the RESET handler must still call remove_all
-    instead of dereferencing a None send thread.
-    """
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store import (
-        protocol,
-    )
-
-    call_order: list[str] = []
-    fake_store = MagicMock()
-    fake_store.remove_all.side_effect = lambda force: call_order.append("remove_all")
-
-    fake_store_worker = MagicMock()
-    fake_store_worker.kv_send_thread = None
-    fake_store_worker.store = fake_store
-
-    fake_socket = MagicMock()
-    sent: list[bytes] = []
-    fake_socket.send.side_effect = lambda frame: sent.append(frame)
-
-    msg_type = protocol.RESET_MSG
-    if msg_type == protocol.RESET_MSG:
-        try:
-            if fake_store_worker.kv_send_thread is not None:
-                fake_store_worker.kv_send_thread.request_queue.join()
-            fake_store_worker.store.remove_all(force=True)
-            fake_socket.send(protocol.RESP_OK)
-        except Exception:
-            fake_socket.send(protocol.RESP_ERR)
-
-    assert call_order == ["remove_all"]
-    assert sent == [protocol.RESP_OK]
+    instance.recv_request_queue = MagicMock()
+    instance.recv_request_queue.join.side_effect = step("receive")
+    instance.kv_send_thread = MagicMock() if has_sender else None
+    if has_sender:
+        instance.kv_send_thread.request_queue.join.side_effect = step("send")
+    instance.aux_store_writer = MagicMock()
+    instance.aux_store_writer.drain.side_effect = step("routes")
+    instance.aux_store = MagicMock()
+    instance.aux_store.clear.side_effect = step("local")
+    instance.store = MagicMock()
+    instance.store.remove_all.side_effect = step("remove")
+    expected = [
+        "receive",
+        *(["send"] if has_sender else []),
+        "routes",
+        "remove",
+        "local",
+    ]
+    if failure:
+        with pytest.raises(RuntimeError, match="injected|status -1"):
+            instance.reset_store()
+        last = "remove" if failure == "negative_status" else failure
+        assert events == expected[: expected.index(last) + 1]
+    else:
+        instance.reset_store()
+        instance.store.remove_all.assert_called_once_with(force=True)
+        assert events == expected
+    instance.store = None  # The test does not own a live transfer engine.
 
 
 def test_shutdown_closes_worker_store():
@@ -1082,3 +1039,148 @@ def test_shutdown_scheduler_role_is_noop():
     # Scheduler role holds no store handle, so shutdown must be a safe no-op.
     assert connector.connector_worker is None
     connector.shutdown()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_lookup_phase_timings_separate_queue_execution_and_observation(
+    monkeypatch, failed
+):
+    with patch.object(worker, "make_zmq_socket") as make_socket:
+        client = worker.LookupKeyClient(_make_vllm_config())
+    queue_gate = threading.Event()
+    reply_gate = threading.Event()
+    receiving = threading.Event()
+    now = [1000]
+    monkeypatch.setattr(worker.time, "monotonic_ns", lambda: now[0])
+
+    def recv():
+        receiving.set()
+        assert reply_gate.wait(5)
+        if failed:
+            raise RuntimeError("lookup failed")
+        return (7).to_bytes(4, "big")
+
+    make_socket.return_value.recv.side_effect = recv
+    client.executor.submit(queue_gate.wait, 5)
+    try:
+        assert client.lookup("req", 128, [], non_block=True, record_timing=True) is None
+        future = client.futures["req"]
+        now[0] = 2000
+        assert client.lookup("req", 128, [], non_block=True, record_timing=True) is None
+        assert client.futures["req"] is future
+        assert client.take_prefill_lookup_stats().completed == 0
+        now[0] = 5000
+        queue_gate.set()
+        assert receiving.wait(5)
+        now[0] = 11000
+        reply_gate.set()
+        if failed:
+            with pytest.raises(RuntimeError, match="lookup failed"):
+                future.result(timeout=5)
+        else:
+            assert future.result(timeout=5).hit_length == 7
+        # Completed by the executor, but not yet observed by the scheduler.
+        assert client.take_prefill_lookup_stats().completed == 0
+        now[0] = 31000
+        result = client.lookup("req", 128, [], non_block=True, record_timing=True)
+        assert result.hit_length == (0 if failed else 7)
+        stats = client.take_prefill_lookup_stats()
+        assert stats.completed == 1
+        assert stats.failed == int(failed)
+        assert stats.queue_duration_ns == 4000
+        assert stats.execution_duration_ns == 6000
+        assert stats.observation_duration_ns == 20000
+        assert client.take_prefill_lookup_stats().completed == 0
+        assert not client.futures
+        assert not client._lookup_timings
+    finally:
+        queue_gate.set()
+        reply_gate.set()
+        client.executor.shutdown(wait=True)
+        client.close()
+        client.ctx.term()
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_lookup_phase_timings_discard_pending_attempt(running):
+    with patch.object(worker, "make_zmq_socket") as make_socket:
+        client = worker.LookupKeyClient(_make_vllm_config())
+    gate = threading.Event()
+    receiving = threading.Event()
+
+    def recv():
+        receiving.set()
+        assert gate.wait(5)
+        return (7).to_bytes(4, "big")
+
+    make_socket.return_value.recv.side_effect = recv
+    if not running:
+        client.executor.submit(gate.wait, 5)
+    try:
+        assert client.lookup("req", 128, [], non_block=True, record_timing=True) is None
+        future = client.futures["req"]
+        if running:
+            assert receiving.wait(5)
+        client.discard("req")
+        gate.set()
+        if running:
+            future.result(timeout=5)
+        else:
+            assert future.cancelled()
+        assert not client.futures
+        assert not client._lookup_timings
+        assert client.take_prefill_lookup_stats().completed == 0
+    finally:
+        gate.set()
+        client.executor.shutdown(wait=True)
+        client.close()
+        client.ctx.term()
+
+
+def test_lookup_phase_timings_disabled_does_not_read_clock(monkeypatch):
+    with patch.object(worker, "make_zmq_socket") as make_socket:
+        client = worker.LookupKeyClient(_make_vllm_config())
+    make_socket.return_value.recv.return_value = (7).to_bytes(4, "big")
+    clock = MagicMock(side_effect=AssertionError("timing disabled"))
+    monkeypatch.setattr(worker.time, "monotonic_ns", clock)
+    try:
+        assert client.lookup("req", 128, []).hit_length == 7
+        clock.assert_not_called()
+        assert client.take_prefill_lookup_stats().completed == 0
+    finally:
+        client.executor.shutdown(wait=True)
+        client.close()
+        client.ctx.term()
+
+
+@pytest.mark.parametrize(
+    "enabled,consumer,output_tokens,expected",
+    [
+        (False, False, 0, False),
+        (True, False, 0, True),
+        (True, False, 1, False),
+        (True, True, 0, False),
+    ],
+)
+def test_prefill_lookup_timing_only_for_enabled_prefill(
+    enabled, consumer, output_tokens, expected
+):
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeStoreConnector",
+        kv_role="kv_consumer" if consumer else "kv_both",
+        kv_connector_extra_config={"lookup_async": True, "enable_lookup": True},
+    )
+    vllm_config.observability_config.enable_prefill_batching_metrics = enabled
+    with (
+        set_current_vllm_config(vllm_config),
+        patch.object(scheduler, "LookupKeyClient") as client_cls,
+    ):
+        sched = scheduler.MooncakeStoreScheduler(vllm_config, _make_kv_cache_config())
+    client_cls.return_value.lookup.return_value = None
+    request = MagicMock()
+    request.max_cache_hit_length = None
+    request.num_tokens = 4 * sched._block_size
+    request.num_output_tokens = output_tokens
+    request.prefill_stats = object()
+    sched.get_num_new_matched_tokens(request, 0)
+    assert client_cls.return_value.lookup.call_args.kwargs["record_timing"] is expected
