@@ -106,6 +106,17 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
             raise ValueError(
                 "nvfp4_per_token online quantization requires a Blackwell (SM100) GPU."
             )
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+        if moe.activation == MoEActivation.RELU2_CLAMP_NO_MUL:
+            if moe.moe_backend not in ("auto", "flashinfer_prims", "flashinfer_trtllm"):
+                raise ValueError(
+                    "NT4 online NVFP4 requires flashinfer_prims or flashinfer_trtllm"
+                )
+            if moe.in_dtype != torch.bfloat16 or moe.has_bias:
+                raise ValueError(
+                    "NT4 online NVFP4 requires BF16 inputs and bias-free experts"
+                )
         super().__init__(moe)
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
             config=self.moe,

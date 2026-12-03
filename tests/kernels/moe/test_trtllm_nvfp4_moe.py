@@ -512,3 +512,196 @@ if __name__ == "__main__":
         False,
         None,
     )
+
+
+def _nt4_quantized_reference(x, w1, w2, ids, weights, clamp):
+    """Independent projection/activation/quantization reference for NT4."""
+    from flashinfer import SfLayout, nvfp4_quantize
+
+    def roundtrip(value):
+        packed, scales, decode_scale = nvfp4_quantize(
+            value.contiguous(),
+            NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE,
+            sfLayout=SfLayout.layout_linear,
+            per_token_activation=True,
+        )
+        return dequantize_nvfp4_to_dtype(
+            packed,
+            scales,
+            1.0 / decode_scale[:, None],
+            dtype=torch.float32,
+            device=value.device,
+            is_sf_linear_layout=True,
+        )
+
+    x = roundtrip(x)
+    up = torch.stack(
+        [
+            x[token] @ w1[expert].T
+            for token, row in enumerate(ids.tolist())
+            for expert in row
+        ]
+    ).to(torch.bfloat16)
+    if clamp is not None:
+        up = (clamp * torch.tanh(up.float() / clamp)).to(torch.bfloat16)
+    activated = up.float().relu().square().to(torch.bfloat16)
+    activated = (activated.float() * weights.reshape(-1, 1)).to(torch.bfloat16)
+    down_input = roundtrip(activated)
+    parts = torch.stack(
+        [
+            down_input[route] @ w2[expert].T
+            for route, expert in enumerate(ids.flatten().tolist())
+        ]
+    ).to(torch.bfloat16)
+    return parts.float().view(*ids.shape, -1).sum(1).to(torch.bfloat16)
+
+
+def _make_nt4_online_case(backend, m, n, k, clamp):
+    from vllm.model_executor.layers.quantization.online.nvfp4 import (
+        Nvfp4OnlineMoEMethod,
+    )
+
+    experts, topk = 4, 2
+    config = FusedMoEConfig(
+        num_experts=experts,
+        experts_per_token=topk,
+        hidden_dim=k,
+        intermediate_size=n,
+        num_local_experts=experts,
+        num_logical_experts=experts,
+        activation=MoEActivation.RELU2_CLAMP_NO_MUL,
+        activation_clamp_value=clamp,
+        device="cuda",
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.bfloat16,
+        routing_method=RoutingMethodType.TopK,
+        max_num_tokens=next_power_of_2(m),
+        moe_backend=backend,
+    )
+    method = Nvfp4OnlineMoEMethod(moe=config)
+    layer = torch.nn.Module()
+    layer.moe_config = config
+    layer.activation = config.activation
+    layer.num_experts = layer.global_num_experts = experts
+    layer.dwdp_manager = None
+    layer.expert_map = None
+    layer.apply_router_weight_on_input = False
+    layer._expert_routing_tables = lambda: None
+    # Different per-expert ranges detect accidentally shared/global scales.
+    magnitude = torch.tensor([0.01, 0.03, 0.1, 0.2], device="cuda")[:, None, None]
+    for name, shape in (
+        ("w13_weight", (experts, n, k)),
+        ("w2_weight", (experts, k, n)),
+    ):
+        layer.register_parameter(
+            name,
+            torch.nn.Parameter(
+                (torch.randn(shape, device="cuda") * magnitude).to(torch.bfloat16),
+                requires_grad=False,
+            ),
+        )
+    method._quantize_weights(layer)
+    reference_weights = []
+    for prefix in ("w13", "w2"):
+        reference_weights.append(
+            torch.stack(
+                [
+                    dequantize_nvfp4_to_dtype(
+                        getattr(layer, prefix + "_weight")[expert],
+                        getattr(layer, prefix + "_weight_scale")[expert],
+                        1 / getattr(layer, prefix + "_weight_scale_2")[expert],
+                        dtype=torch.float32,
+                        device="cuda",
+                        is_sf_linear_layout=True,
+                    )
+                    for expert in range(experts)
+                ]
+            )
+        )
+    method._setup_kernel(layer)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    ids = torch.stack((torch.arange(m) % experts, (torch.arange(m) + 1) % experts), 1)
+    ids = ids.to(device="cuda", dtype=torch.int32)
+    weights = torch.tensor([0.01379, 0.87651], device="cuda").repeat(m, 1)
+    weights[0, 0] = 0
+    return method, layer, x, ids, weights, reference_weights
+
+
+def _assert_nt4_reference(actual, expected, clamp):
+    if clamp is not None:
+        torch.testing.assert_close(actual, expected, atol=0.015, rtol=0.04)
+        return
+    # FP4 requantization amplifies BF16 rounding differences from float32
+    # accumulation order. Bound every token, without dividing by individual
+    # outputs that can nearly cancel in the down projection.
+    actual, expected = actual.float(), expected.float()
+    error = actual - expected
+    relative_l2 = error.norm(dim=-1) / expected.norm(dim=-1).clamp_min(1e-6)
+    torch.testing.assert_close(
+        relative_l2, torch.zeros_like(relative_l2), atol=0.015, rtol=0
+    )
+    scale = expected.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
+    torch.testing.assert_close(actual / scale, expected / scale, atol=0.02, rtol=0)
+
+
+@pytest.mark.parametrize("backend", ["flashinfer_prims", "flashinfer_trtllm"])
+@pytest.mark.parametrize(
+    "shape", [(1, 512, 512), (17, 512, 512), (129, 512, 1024), (513, 512, 512)]
+)
+@pytest.mark.parametrize("clamp", [0.25, None])
+@torch.inference_mode()
+def test_nt4_online_nvfp4_pre_down_routing(backend, shape, clamp, workspace_init):
+    """Both backends quantize after NT4's BF16 activation and router multiply."""
+    set_random_seed(19)
+    with set_current_vllm_config(VllmConfig()):
+        m, n, k = shape
+        method, layer, x, ids, weights, matrices = _make_nt4_online_case(
+            backend, m, n, k, clamp
+        )
+        expected = _nt4_quantized_reference(
+            x, matrices[0], matrices[1], ids, weights, clamp
+        )
+        actual = method.apply(layer, x, weights, ids, None, None)
+        assert actual.shape == x.shape
+        _assert_nt4_reference(actual, expected, clamp)
+        torch.testing.assert_close(
+            method.moe_kernel.fused_experts.g1_scale_c, layer.w13_weight_scale_2
+        )
+        assert layer.w13_weight.dtype == layer.w2_weight.dtype == torch.uint8
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            method.apply(layer, x, weights, ids, None, None)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = method.apply(layer, x, weights, ids, None, None)
+        # Change both data and assignments, so capture cannot reuse stale routing.
+        x.mul_(0.5)
+        ids.copy_((ids + 1) % 4)
+        weights.mul_(0.7)
+        graph.replay()
+        expected = _nt4_quantized_reference(
+            x, matrices[0], matrices[1], ids, weights, clamp
+        )
+        _assert_nt4_reference(captured, expected, clamp)
+        eager = method.apply(layer, x, weights, ids, None, None)
+        torch.testing.assert_close(captured, eager, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("backend", ["flashinfer_prims", "flashinfer_trtllm"])
+@torch.inference_mode()
+def test_nt4_deferred_finalize_does_not_apply_routing_twice(backend, workspace_init):
+    with set_current_vllm_config(VllmConfig()):
+        method, layer, x, ids, weights, _ = _make_nt4_online_case(
+            backend, 17, 512, 512, 0.25
+        )
+        layer.moe_config.moe_parallel_config = replace(
+            layer.moe_config.moe_parallel_config, tp_size=2
+        )
+        check_deferred_moe_finalize(
+            layer.moe_config,
+            lambda: method.apply(layer, x, weights, ids, None, None),
+            router_weights=torch.ones_like(weights),
+        )

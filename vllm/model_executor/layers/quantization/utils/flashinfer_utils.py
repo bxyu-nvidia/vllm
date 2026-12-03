@@ -31,6 +31,11 @@ def has_flashinfer_situ_activation() -> bool:
 def activation_to_flashinfer_type(activation: MoEActivation) -> "ActivationType":
     from flashinfer.fused_moe.core import ActivationType
 
+    if activation == MoEActivation.RELU2_CLAMP_NO_MUL:
+        nt4 = getattr(ActivationType, "Relu2Clamp", None)
+        if nt4 is None:
+            raise ValueError("The installed FlashInfer lacks the NT4 NVFP4 port")
+        return nt4
     if activation == MoEActivation.SITU:
         situ = getattr(ActivationType, "Situ", None)
         if situ is None:

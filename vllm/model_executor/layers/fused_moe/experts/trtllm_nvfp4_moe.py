@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import math
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -66,6 +68,15 @@ class TrtLlmNvFp4ExpertsBase:
         self.local_num_experts = moe_config.num_local_experts
         self.ep_rank = moe_config.moe_parallel_config.ep_rank
         self.is_situ = moe_config.activation == MoEActivation.SITU
+        self.is_nt4 = moe_config.activation == MoEActivation.RELU2_CLAMP_NO_MUL
+        if self.is_nt4:
+            if not per_token_activation or moe_config.in_dtype != torch.bfloat16:
+                raise ValueError("NT4 NVFP4 requires per-token BF16 activations")
+            if moe_config.has_bias:
+                raise ValueError("NT4 NVFP4 experts do not support bias")
+            clamp = moe_config.activation_clamp_value
+            if clamp is not None and (not math.isfinite(clamp) or clamp <= 0):
+                raise ValueError("activation_clamp_value must be positive and finite")
 
         self.g1_scale_c = self._compute_g1_scale_c()
 
@@ -122,6 +133,10 @@ class TrtLlmNvFp4ExpertsBase:
             self.gemm1_beta = _per_expert(situ_linear_beta)
             self.gemm1_clamp_limit = None
 
+        if self.is_nt4:
+            clamp = moe_config.activation_clamp_value
+            self.gemm1_clamp_limit = _per_expert(0.0 if clamp is None else clamp)
+
         # Unfolded values: process_weights_after_loading reruns on weight reload.
         self._gemm1_clamp_limit_unfolded = self.gemm1_clamp_limit
         self._gemm1_beta_unfolded = self.gemm1_beta
@@ -137,6 +152,10 @@ class TrtLlmNvFp4ExpertsBase:
     def _compute_g1_scale_c(self) -> torch.Tensor:
         assert self.quant_config.g1_alphas is not None
         assert self.quant_config.a2_gscale is not None
+        if self.is_nt4:
+            # The identity FC1 epilogue must emit dequantized BF16 before NT4's
+            # clamp/activation, and FC2 uses its own per-token quantization.
+            return self.quant_config.g1_alphas.clone()
         if not self.moe_config.is_act_and_mul:
             return self.quant_config.a2_gscale.clone()
         if self.is_situ:
@@ -157,7 +176,7 @@ class TrtLlmNvFp4ExpertsBase:
             self.gemm1_clamp_limit = layer.gemm1_clamp_limit
             value = self._gemm1_clamp_limit_unfolded
             assert value is not None
-            if not self.is_situ:
+            if not (self.is_situ or self.is_nt4):
                 assert self.quant_config.g1_alphas is not None
                 value = value / self.quant_config.g1_alphas
             self.gemm1_clamp_limit.copy_(value)
@@ -165,7 +184,7 @@ class TrtLlmNvFp4ExpertsBase:
             self.gemm1_beta = layer.gemm1_beta
             value = self._gemm1_beta_unfolded
             assert value is not None
-            if not self.is_situ:
+            if not (self.is_situ or self.is_nt4):
                 assert self.quant_config.g1_alphas is not None
                 value = value / self.quant_config.g1_alphas
             self.gemm1_beta.copy_(value)
@@ -195,8 +214,12 @@ class TrtLlmNvFp4ExpertsBase:
         # raw GEMM1 accumulator, so they are registered as-is without the
         # g1_alphas fold used by the SwiGLU-OAI clamp/beta below.
         clamp_limit = self._gemm1_clamp_limit_unfolded
-        if clamp_limit is not None and not self.is_situ:
-            gemm1_clamp_limit = clamp_limit / self.quant_config.g1_alphas
+        if clamp_limit is not None:
+            gemm1_clamp_limit = (
+                clamp_limit
+                if self.is_situ or self.is_nt4
+                else clamp_limit / self.quant_config.g1_alphas
+            )
             layer.register_parameter(
                 "gemm1_clamp_limit",
                 torch.nn.Parameter(gemm1_clamp_limit, requires_grad=False),
@@ -252,6 +275,10 @@ class TrtLlmNvFp4ExpertsBase:
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
         """Supports SITU only when the installed FlashInfer exposes it."""
+        if activation == MoEActivation.RELU2_CLAMP_NO_MUL:
+            from flashinfer import ActivationType
+
+            return hasattr(ActivationType, "Relu2Clamp")
         if activation == MoEActivation.SITU:
             return has_flashinfer_situ_activation()
         return activation in [
@@ -442,6 +469,8 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         apply_router_weight_on_input: bool,
     ) -> UnfinalizedMoEOutput | None:
         assert self._supports_activation(activation)
+        if self.is_nt4 and apply_router_weight_on_input:
+            raise ValueError("NT4 applies router weights after activation, before FC2")
         # Per-token defers input quant to _invoke_kernel, so a1q_scale is None.
         assert a1q_scale is not None or self.expects_unquantized_inputs
 
@@ -488,6 +517,13 @@ class TrtLlmNvFp4ExpertsMonolithic(
     TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsMonolithic
 ):
     """Monolithic version of the kernel (router + experts)."""
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return (
+            activation != MoEActivation.RELU2_CLAMP_NO_MUL
+            and TrtLlmNvFp4ExpertsBase._supports_activation(activation)
+        )
 
     def supports_routing_replay_capture(self) -> bool:
         return True
