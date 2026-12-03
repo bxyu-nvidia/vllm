@@ -78,6 +78,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     CircularBufferSpec,
     FullAttentionSpec,
     KVCacheLayout,
@@ -1544,6 +1545,20 @@ class NixlBaseConnectorWorker:
                     block_stride = physical_page_size
                 else:
                     block_stride = cache.stride(0) * cache.element_size()
+                    if (
+                        self._has_mamba
+                        and isinstance(layer_spec, AttentionSpec)
+                        and layer_spec.num_kv_heads == 1
+                        and cache.is_contiguous()
+                        and physical_page_size < block_stride
+                        and cache.nbytes == num_blocks * physical_page_size
+                    ):
+                        # HMA can give SDSA's indexer and core different logical
+                        # block sizes. NIXL subdivides both by the shared transfer
+                        # ratio; a contiguous MQA core row can therefore contain
+                        # multiple transfer pages. Address those byte slices, not
+                        # whole kernel rows (which would overrun the allocation).
+                        block_stride = physical_page_size
                 # A connector that registers the backing as one memory region
                 # may need its length rounded up to a page boundary. Such a tail
                 # is shorter than one block, so it cannot make the storage

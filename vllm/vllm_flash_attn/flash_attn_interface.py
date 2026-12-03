@@ -442,7 +442,8 @@ def flash_attn_varlen_func(
             and torch.cuda.get_device_capability()[0] == 9
         )
 
-        out, softmax_lse, _, _ = _flash_attn_fwd(
+        # FA4 may append auxiliary outputs; only O and LSE are public here.
+        out, softmax_lse, *_ = _flash_attn_fwd(
             q,
             k,
             v,

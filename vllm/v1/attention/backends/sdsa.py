@@ -169,9 +169,10 @@ class SdsaIndexerBackend(AttentionBackend):
 
 @dataclass
 class SdsaPagesMetadata(AttentionMetadata):
-    """A step's token count and each request's pages, shared by the indexer
-    cache and the core: they locate the indexer's keys and map its selected
-    keys to core cache slots."""
+    """A step's token count and the request page table for one cache group.
+
+    Indexer and core metadata use this schema but have independent page IDs.
+    """
 
     num_actual_tokens: int
     block_table: torch.Tensor
@@ -215,6 +216,7 @@ class SdsaIndexerMetadata(SdsaPagesMetadata):
 
     num_decodes: int
     decode_rows: int
+    decode_request_indices: torch.Tensor | None
     query_slots: torch.Tensor
     token_requests: torch.Tensor
     dense_lens: torch.Tensor | None
@@ -257,6 +259,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         rows = int(query_lens[:num_decodes].max()) if num_decodes else 1
         lengths = common.seq_lens[:num_decodes]
         table = common.block_table_tensor[:num_decodes]
+        request_indices = None
         if ((query_lens[:num_decodes] != rows) & (query_lens[:num_decodes] > 0)).any():
             # Decodes of unequal lengths: each token a one-row decode of its own
             # length, as DSA's builder flattens them.
@@ -267,6 +270,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             token = torch.arange(num_tokens, device=self.device)
             lengths = lengths[request] - starts[request + 1] + token + 1
             table, num_decodes, rows = table[request], num_tokens, 1
+            request_indices = request
         rule = SDSA_CONFIG.fused("decode")
         build_decode_metadata = (
             decode_metadata if nm4_switches.HOST2 else decode_metadata_torch
@@ -304,6 +308,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             block_table=table,
             num_decodes=num_decodes,
             decode_rows=rows,
+            decode_request_indices=request_indices,
             query_slots=(
                 self.decode_slots[: len(tokens)]
                 if prefill is None
@@ -572,6 +577,9 @@ class SdsaAttentionImpl(AttentionImpl):
         indexer = metadata[self.indexer_name]
         assert isinstance(indexer, SdsaIndexerMetadata)
         decode_tokens = min(indexer.num_decodes * indexer.decode_rows, num_tokens)
+        core_table = attn_metadata.block_table
+        if indexer.decode_request_indices is not None:
+            core_table = core_table[indexer.decode_request_indices]
         prefill = indexer.prefill
 
         # (B, 1, N, 2*D) -> token rows [K | V]; K and V as (B*N, 1, 1, D) views.
@@ -681,7 +689,7 @@ class SdsaAttentionImpl(AttentionImpl):
             token_sparse_kv_indices(
                 self.topk_indices_buffer[start:stop],
                 indexer.token_requests[start:stop],
-                indexer.block_table,
+                core_table,
                 block_tables=block_tables,
                 seq_lens=counts,
                 requests_per_token=split,

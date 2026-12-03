@@ -653,8 +653,8 @@ def _packed_h2d(
 class SdsaPrefillPlan:
     """Tile layout for one scheduler step; `run` is called once per layer.
     `block_table` holds the planned requests' pages of PAGE tokens in order,
-    which locate both the indexer's keys and the core's K/V. `core` is the
-    step's core attention for layers of `heads` heads. The step's query rows
+    which locate the indexer's keys. `run` receives the core's own page table.
+    `core` is the step's core attention for layers of `heads` heads. The query rows
     are its `first_row` decode rows, then the tiles' rows; `query_slots` maps
     the step's query tokens to them."""
 
@@ -771,6 +771,7 @@ class SdsaPrefillPlan:
         key_cache: torch.Tensor,
         key_scales: torch.Tensor | None,
         *,
+        core_block_table: torch.Tensor,
         indexer_dtype: str,
         out: torch.Tensor,
         valid_counts: torch.Tensor,
@@ -829,7 +830,7 @@ class SdsaPrefillPlan:
         sample_keys, sample_scales, *scratch, dense_scores = self.arena
         if self.core == "union":
             _compile_union_sizes(
-                self.group, self.block_table, self.unions, valid_counts, mask
+                self.group, core_block_table, self.unions, valid_counts, mask
             )
         if self.fused:
             samples = tiles.gather_sample(
@@ -879,7 +880,7 @@ class SdsaPrefillPlan:
                     positions,
                     self.query_rows[rows],
                     self.union_requests[rows],
-                    self.block_table,
+                    core_block_table,
                     self.unions,
                     valid_counts,
                 )
@@ -891,7 +892,7 @@ class SdsaPrefillPlan:
                 self.query_rows[rows],
                 self.group_batches[groups],
                 self.union_requests[groups],
-                self.block_table,
+                core_block_table,
                 union=self.unions,
                 union_sizes=valid_counts,
                 mask=mask,

@@ -678,6 +678,9 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
             ],
             dim=-1,
         )
+        # The gate crosses the opaque GDP op partition. Materialize its row
+        # stride so Inductor GEMM padding cannot change that boundary layout.
+        gate = gate.contiguous()
         if self.g_clamp_value is not None:
             a = self.clamp_decay_input(a)
         # Zeros: the op leaves padded rows, and all rows of profile runs, unwritten.
@@ -1093,9 +1096,13 @@ class Nemotron4MoEOutput(nn.Module):
         # params_dtype is the activation dtype even for quantized projections
         # or a disabled output norm.
         hidden_states = hidden_states.to(self.projection.params_dtype)
-        # The opaque MoE runner cannot fuse the native norm with its kernels.
-        with ir.ops.rms_norm.set_priority(["vllm_c", "native"]):
+        if torch.compiler.is_compiling():
             hidden_states = self.norm(hidden_states)
+        else:
+            # Eager execution inside the opaque MoE runner cannot fuse the
+            # native norm. Do not mutate dispatch priority while tracing.
+            with ir.ops.rms_norm.set_priority(["vllm_c", "native"]):
+                hidden_states = self.norm(hidden_states)
         return self.projection(hidden_states)[0]
 
 

@@ -42,6 +42,7 @@ from vllm.v1.attention.backends.sdsa import (
     SdsaAttentionBackend,
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
+    SdsaPagesMetadata,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -50,7 +51,7 @@ E4M3 = torch.float8_e4m3fn
 
 class SdsaIndexerCache(DeepseekV32IndexerCache):
     """The indexer's key cache, a key's value and scale bytes per key. It shares the
-    core's KV cache group, so one block table and one slot mapping locate both.
+    core's kernel page size; each cache has its own block table and slot mapping.
     Each PAGE-key page holds its keys, then their scales (`indexer_pages`).
     This class is DSA's indexer key cache (DeepseekV32IndexerCache). Thus vLLM
     sizes, allocates and binds it as it does for DeepSeek V3.2."""
@@ -273,7 +274,7 @@ class SdsaAttention(nn.Module):
         assert isinstance(attn_metadata, dict)
         metadata = attn_metadata[self.indexer_cache.prefix]
         assert isinstance(metadata, SdsaIndexerMetadata)
-        # The indexer cache and the core share one block table and slot mapping.
+        # Cache groups may assign different physical blocks to indexer and core.
         block_table = metadata.block_table
         num_decodes, rows_per_decode = metadata.num_decodes, metadata.decode_rows
         num_decode_rows, prefill = num_decodes * rows_per_decode, metadata.prefill
@@ -363,11 +364,14 @@ class SdsaAttention(nn.Module):
                 gathered = sp_all_gather(own.view(torch.float32))[:num_decode_rows]
                 self.topk_indices[:num_decode_rows] = gathered.view(torch.int32)
         if prefill is not None:
+            core_metadata = attn_metadata[self.core.layer_name]
+            assert isinstance(core_metadata, SdsaPagesMetadata)
             prefill.run(
                 packed_query[num_decode_rows:],
                 _rows(query_scales, slice(num_decode_rows, None)),
                 key_cache,
                 key_scales,
+                core_block_table=core_metadata.block_table[-len(prefill.block_table) :],
                 indexer_dtype=self.indexer_dtype,
                 out=self.topk_indices[num_decode_rows:],
                 valid_counts=self.valid_counts,

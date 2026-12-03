@@ -64,6 +64,38 @@ stale ring cursors. A continuing request that changes slots migrates all canonic
 state, rings and trackers, including after asynchronous rejection. The existing
 warmup cleanup now includes GDP rings and cursors.
 
+## Compilation and cache transfer
+
+The default compilation split points include `vllm::nemotron4_gdp` and
+`vllm::sdsa_indexer`. The GDP gate is contiguous at the opaque-op boundary so
+Inductor's padded GEMM output stride cannot leak into the next compiled region.
+The MoE output norm uses normal IR dispatch while tracing; its eager override
+stays outside the traced graph.
+
+SDSA indexer and attention caches may occupy separate hybrid cache groups, with
+different manager block sizes and unrelated physical block IDs. Both expose
+64-token kernel pages. Selection reads the indexer table, while prefill unions
+and decode token slots use the core attention table. Ragged speculative rows
+carry their original request indices when selecting the core table. NIXL uses
+shared transfer granularity across the hybrid groups; a contiguous MQA kernel
+row can contain multiple transfer pages. Registration splits that row into byte
+slices so descriptor offsets remain within the owning cache allocation.
+
+NIXL transfer requires `VLLM_SSM_CONV_STATE_LAYOUT=DS`. GDP's convolution layout
+is `[V_0, ..., V_(N-1), K_0, ..., K_(N-1), Q]`. Each Householder projection is
+sharded independently across heads; merging all V or K projections into one
+transfer range would assign the wrong heads when P and D use different TP sizes.
+The transfer contains canonical convolution history and the FP32 recurrent
+matrix. Replay rings and cursors are local scratch and are reset on import.
+
+Mooncake restart persistence requires an independent store owner
+(`mode=standalone-store`); an embedded worker-owned pool disappears with that
+worker. Keep the model/cache namespace, checkpoint weights, KV dtype, state
+layout, and connector configuration consistent across the writer and reader.
+A restarted engine must start with an empty local cache to establish an external
+hit. Store-owner or master restart durability requires a separate offload/recovery
+test; engine restart alone does not establish disk durability.
+
 ## Validation scope
 
 Kernel tests compare every accepted state and output against an independent FP32
@@ -78,8 +110,11 @@ GDP. They compare uncached generation, prefix-cached ReplaySSM and MTP, includin
 real cache hits, shared prefix checkpoints and full decode CUDA graphs. An
 n-gram draft check exercises accepted drafts as well as rejection; synthetic MTP
 weights exercise the all-rejected path. This is integration validation with synthetic weights, not a
-trained-checkpoint quality evaluation. SDSA cache-page adaptation and multi-node
-NIXL/Mooncake/NCCL validation remain separate steps. No serving throughput claim
+trained-checkpoint quality evaluation. Additional SDSA tests poison indexer pages
+and compare the independent core page mapping against an FP32 attention oracle,
+including ragged rows, BF16/FP8 caches, and graph replay. GDP transfer geometry
+tests cover Householder sharding in both TP directions. Multi-node
+NIXL/Mooncake/NCCL validation remains separate. No serving throughput claim
 is made for this implementation.
 
 The pipeline's `results/nt4-build-contract/step5/` contains exact test results,
