@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Engine-level parity: ReplaySSM standard decode vs the baseline SSM kernel."""
 
+import json
 import os
 from inspect import signature
 
@@ -58,6 +59,135 @@ FLASHINFER_PROMPTS = [
     "The capital of France is",
     "It was the best of times, it was the worst of times,",
 ]
+
+
+@pytest.mark.parametrize("moe_backend", ["flashinfer_prims", "flashinfer_trtllm"])
+def test_super35_local_nvfp4_mtp_replayssm(
+    vllm_runner, monkeypatch, tmp_path, record_property, moe_backend
+):
+    """Shared NT4 changes must preserve Super 3.5's Mamba/MoE/MTP engine path."""
+    import torch
+    from transformers import NemotronHConfig
+
+    from vllm import SamplingParams
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_device_capability_family(100):
+        pytest.skip("Online NVFP4 requires Blackwell")
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+    # Retain per-step graph observations until both requests have been checked.
+    monkeypatch.setenv("VLLM_LOG_STATS_INTERVAL", "3600")
+    envs.disable_envs_cache()
+    config = NemotronHConfig(
+        architectures=["NemotronHForCausalLM"],
+        vocab_size=128,
+        hidden_size=512,
+        num_hidden_layers=4,
+        hybrid_override_pattern="M*E-",
+        intermediate_size=512,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=128,
+        max_position_embeddings=2048,
+        mamba_num_heads=4,
+        mamba_head_dim=64,
+        n_groups=1,
+        ssm_state_size=128,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=512,
+        moe_shared_expert_intermediate_size=512,
+        moe_latent_size=512,
+        num_nextn_predict_layers=1,
+        mtp_hybrid_override_pattern="*E",
+        mtp_n_routed_experts=4,
+        residual_in_fp32=True,
+    )
+    config.save_pretrained(tmp_path)
+    common = dict(
+        skip_tokenizer_init=True,
+        load_format="dummy",
+        dtype="bfloat16",
+        max_model_len=2048,
+        max_num_seqs=4,
+        max_num_batched_tokens=512,
+        kv_cache_memory_bytes=256 * 1024**2,
+        gpu_memory_utilization=0.2,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        enable_mamba_shared_prefix_checkpoint=True,
+        prefix_match_unit=128,
+        block_size=128,
+        mamba_cache_mode="align",
+        mamba_backend="flashinfer",
+        mamba_ssm_cache_dtype="float32",
+        kv_cache_dtype="fp8",
+        quantization="nvfp4_per_token",
+        kernel_config={"moe_backend": moe_backend, "enable_flashinfer_autotune": False},
+        seed=42,
+    )
+    prompt = {"prompt_token_ids": [3, 4, 5, 6] * 321 + [7, 8]}
+    sampling = SamplingParams(
+        temperature=0, max_tokens=64, ignore_eos=True, detokenize=False, logprobs=2
+    )
+    with vllm_runner(str(tmp_path), enforce_eager=True, **common) as engine:
+        baseline = engine.llm.generate([prompt], sampling)[0]
+    with vllm_runner(
+        str(tmp_path),
+        use_replayssm=True,
+        replayssm_buffer_len=16,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 5},
+        per_request_spec_decode_metrics="detailed",
+        cudagraph_metrics=True,
+        disable_log_stats=False,
+        compilation_config={
+            "mode": 3,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": [6, 12, 24],
+        },
+        **common,
+    ) as engine:
+        fresh = engine.llm.generate([prompt], sampling)[0]
+        cached = engine.llm.generate([prompt], sampling)[0]
+        assert cached.num_cached_tokens > 0
+        assert fresh.outputs[0].spec_decode_metrics.num_draft_tokens > 0
+        full_graph_executions = sum(
+            stat.runtime_mode == "FULL"
+            for logger in engine.llm.llm_engine.logger_manager.stat_loggers
+            for per_engine in getattr(logger, "per_engine_stat_loggers", {}).values()
+            if (graph_log := getattr(per_engine, "cudagraph_logging", None))
+            for stat in graph_log.stats
+        )
+        assert full_graph_executions > 0
+    expected = baseline.outputs[0]
+    errors = []
+    for result in (fresh, cached):
+        output = result.outputs[0]
+        assert output.token_ids == expected.token_ids
+        actual_lp = torch.tensor(
+            [p[t].logprob for t, p in zip(output.token_ids, output.logprobs)]
+        )
+        expected_lp = torch.tensor(
+            [p[t].logprob for t, p in zip(expected.token_ids, expected.logprobs)]
+        )
+        assert torch.isfinite(actual_lp).all()
+        torch.testing.assert_close(actual_lp, expected_lp, atol=0.01, rtol=0)
+        errors.append((actual_lp - expected_lp).abs().max().item())
+    record_property(
+        "super35_engine",
+        json.dumps(
+            {
+                "backend": moe_backend,
+                "tokens": len(expected.token_ids),
+                "prefix_hit_tokens": cached.num_cached_tokens,
+                "full_graph_executions": full_graph_executions,
+                "logprob_max_errors": errors,
+                "speculation": fresh.outputs[0].spec_decode_metrics.to_dict(),
+            }
+        ),
+    )
+
 
 requires_flashinfer_replayssm_materialization = pytest.mark.skipif(
     not (HAS_FLASHINFER_CHECKPOINTING_SSU and HAS_FLASHINFER_REPLAYSSM_MATERIALIZE),
