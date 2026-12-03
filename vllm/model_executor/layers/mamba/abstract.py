@@ -25,6 +25,9 @@ class MambaBase(AttentionLayerBase):
     kv_cache: tuple[torch.Tensor, ...]
     # ReplaySSM rings are auxiliary backend state, not canonical Mamba pages.
     replayssm_cache: tuple[torch.Tensor, ...] = ()
+    replayssm_buffer_len: int | None
+    _replayssm_ring_start: torch.Tensor
+    _replayssm_prev_num_accepted: torch.Tensor
     supports_dcp: bool = False
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:

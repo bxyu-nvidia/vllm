@@ -77,9 +77,9 @@ execution. Hybrid construction verifies the full layer pattern and indexer
 requirements; it does not execute the full hybrid model.
 
 GDP mixer and SDSA layer/backend dependencies are included so the model can be
-constructed. Adapting GDP to local ReplaySSM accepted-token state and reconciling
-SDSA's 64-token pages with the 128-token cache/prefix boundary remain subsequent
-integration work. End-to-end hybrid serving, prefix caching, MTP acceptance,
+constructed. GDP now uses the local [ReplaySSM lifecycle](nt4_gdp_replayssm.md), including
+accepted-token state and prefix materialization. Reconciling SDSA's 64-token
+pages with the 128-token cache/prefix boundary remains subsequent integration work. End-to-end hybrid serving, prefix caching, MTP acceptance,
 NIXL/Mooncake transfers, full-checkpoint accuracy, and multi-node NCCL/refit are
 not certified by these tests. Rust frontend media processing is also not ported
 in this step; conditional-generation coverage is for the Python frontend.

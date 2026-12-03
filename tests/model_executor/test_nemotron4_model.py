@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NT4 checkpoint, online-MoE, target and MTP integration contracts."""
 
+import math
+
 import pytest
 import torch
 from torch import nn
@@ -551,3 +553,306 @@ def test_shortcut_routed_input_precedes_mixer_shared_input_follows(
         torch.testing.assert_close(recorder.routed, expected_routed)
         torch.testing.assert_close(recorder.shared, expected_shared)
         assert not torch.equal(recorder.routed, recorder.shared)
+
+
+@pytest.mark.parametrize("capture", [False, True])
+@torch.inference_mode()
+def test_gdp_cached_speculation_matches_accepted_sequence(
+    tmp_path, dist_init, workspace_init, capture
+):
+    """Real GDP conv+recurrence: prefix hit, mixed prefill/decode, rejects and reuse."""
+    from tests.kernels.mamba.test_gdp_replayssm import reference
+    from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+    from vllm.config import CacheConfig
+    from vllm.config.mamba import MambaConfig
+    from vllm.model_executor.layers.mamba.mamba_mixer2 import (
+        share_replayssm_ring_trackers,
+    )
+    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+    from vllm.model_executor.layers.mamba.ops.gdp_replayssm import (
+        gdp_replayssm_materialize,
+    )
+    from vllm.model_executor.layers.mamba.ops.ssu_dispatch import _ReplaySSMGroupContext
+    from vllm.model_executor.models.nemotron4 import Nemotron4GDPMixer
+    from vllm.v1.attention.backends.gdp_attn import GDPAttentionMetadataBuilder
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
+
+    torch.manual_seed(32)
+    cfg = _config(
+        layer_types=["linear_attention"],
+        gdp_head_dim=64,
+        gdp_num_heads=2,
+        gdp_num_groups=2,
+    )
+    mc = _save_config(tmp_path, cfg)
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=2,
+        target_model_config=mc,
+        target_parallel_config=ParallelConfig(),
+    )
+    vc = VllmConfig(
+        model_config=mc,
+        speculative_config=spec,
+        cache_config=CacheConfig(
+            use_replayssm=True,
+            replayssm_buffer_len=4,
+            block_size=16,
+            mamba_block_size=16,
+            mamba_cache_mode="align",
+            enable_prefix_caching=True,
+        ),
+        mamba_config=MambaConfig(backend="flashinfer"),
+    )
+    vc.cache_config.hash_block_size = vc.cache_config.cache_hit_alignment_tokens = 16
+    with (
+        set_current_vllm_config(vc),
+        torch.device("cuda"),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        mixer = Nemotron4GDPMixer(
+            cfg, mc, vc.cache_config, vc.quant_config, prefix="model.layers.0.mixer"
+        )
+        _initialize(mixer)
+        cache_spec = mixer.get_kv_cache_spec(vc)
+        assert cache_spec.num_speculative_blocks == 0
+        assert len(cache_spec.replayssm_shapes) == 4
+        blocks = 20
+        pages = torch.zeros(
+            blocks, 1, 1, cache_spec.page_size_bytes + 64, dtype=torch.uint8
+        )
+        mixer.bind_kv_cache(pages)
+        rings = []
+        for shape, dtype in zip(
+            mixer.get_replayssm_state_shape(), mixer.get_replayssm_state_dtype()
+        ):
+            size = math.prod(shape)
+            backing = torch.zeros(blocks, size + 32, dtype=dtype)
+            rings.append(backing[:, :size].view(blocks, *shape))
+        mixer.replayssm_cache = tuple(rings)
+        share_replayssm_ring_trackers([mixer.prefix], {mixer.prefix: mixer})
+        builder = GDPAttentionMetadataBuilder(
+            cache_spec, [mixer.prefix], vc, torch.device("cuda")
+        )
+        table = torch.tensor(
+            [[1, 2, 3, 4, 5, 6, 7, 8], [10, 11, 12, 13, 14, 15, 16, 17]],
+            dtype=torch.int32,
+        )
+        group = _ReplaySSMGroupContext.create([mixer], table, "align", 16, 2)
+        weight = mixer.conv1d.weight[:, 0].float()
+        histories = [torch.randn(35, mixer.conv_dim), torch.randn(7, mixer.conv_dim)]
+        gates_a = [torch.randn(t.shape[0], mixer.num_heads) for t in histories]
+        gates_b = [
+            torch.randn(t.shape[0], mixer.num_householder * mixer.num_heads)
+            for t in histories
+        ]
+
+        def metadata(lengths, query, prefilling, accepted=None):
+            common = create_common_attn_metadata(
+                BatchSpec(lengths, query), 16, torch.device("cuda")
+            )
+            common = common.replace(
+                block_table_tensor=table[: len(query)],
+                is_prefilling=torch.tensor(prefilling, device="cpu", dtype=torch.bool),
+            )
+            runner_metadata = MambaHybridAttnMetadata(
+                is_prefilling=common.is_prefilling, num_accepted_tokens=accepted
+            )
+            return builder.build(
+                0, common, **runner_metadata.get_extra_attn_kwargs(builder, len(query))
+            )
+
+        def run(meta, x, a, b):
+            out = torch.zeros(x.shape[0], mixer.num_heads, mixer.head_dim)
+            with set_forward_context({mixer.prefix: meta}, vc):
+                mixer._forward(x, b, a, out)
+            return out
+
+        def oracle(x, a, b):
+            # Independent causal convolution, followed by the FP32 GDP recurrence.
+            convolved = torch.nn.functional.conv1d(
+                x.float().T[None],
+                weight[:, None],
+                padding=mixer.conv_kernel_size - 1,
+                groups=mixer.conv_dim,
+            )[0, :, : x.shape[0]].T
+            convolved = torch.nn.functional.silu(convolved).to(torch.bfloat16)
+            v, k, q = mixer._split_heads(convolved, l2norm_qk=False)
+            state = torch.zeros(
+                mixer.num_heads, mixer.head_dim, mixer.key_head_dim, dtype=torch.float32
+            )
+            return reference(
+                state,
+                q,
+                k,
+                v,
+                a,
+                b.reshape(-1, mixer.num_householder, mixer.num_heads),
+                mixer.A_log,
+                mixer.dt_bias,
+            )
+
+        prefill = metadata([35, 7], [35, 7], [True, True])
+        assert prefill.checkpoint_meta.checkpoint_offsets.tolist() == [16, 0]
+        result = run(
+            prefill, torch.cat(histories), torch.cat(gates_a), torch.cat(gates_b)
+        )
+        refs = [oracle(*values) for values in zip(histories, gates_a, gates_b)]
+        torch.testing.assert_close(
+            result[:35].float(), refs[0][0], atol=0.002, rtol=0.04
+        )
+        torch.testing.assert_close(
+            mixer.kv_cache[1][2], refs[0][1][15], atol=0.008, rtol=0.05
+        )
+        conv = (
+            mixer.kv_cache[0]
+            if is_conv_state_dim_first()
+            else mixer.kv_cache[0].transpose(-1, -2)
+        )
+        torch.testing.assert_close(
+            conv[2, :, :3], histories[0][13:16].T, atol=0, rtol=0
+        )
+
+        # A new request resumes from the internal prefix with stale destination rings.
+        # The second row continues as chunked prefill while row zero verifies drafts.
+        table[0] = torch.arange(2, 10, dtype=torch.int32)
+        mixer._replayssm_ring_start[3] = 5
+        mixer._replayssm_prev_num_accepted[3] = 4
+        group.migrate_live_slots(
+            idx_mapping=None,
+            src_cols=torch.tensor([-1, 0], dtype=torch.int32),
+            dst_cols=torch.tensor([1, 0], dtype=torch.int32),
+            initial_state_cols=torch.tensor([0, 0], dtype=torch.int32),
+            num_reqs=2,
+        )
+        group.reset_new_slots(
+            idx_mapping=None,
+            src_cols=torch.tensor([-1, 0], dtype=torch.int32),
+            dst_cols=torch.tensor([1, 0], dtype=torch.int32),
+            num_reqs=2,
+        )
+        histories[0], gates_a[0], gates_b[0] = (
+            histories[0][:16],
+            gates_a[0][:16],
+            gates_b[0][:16],
+        )
+        previous_accepted = torch.ones(2, dtype=torch.int32)
+        live_cols = torch.tensor([1, 0], dtype=torch.int32)
+        for step in range(14):
+            computed = [h.shape[0] for h in histories]
+            queries = [3, 5 if step == 0 else 2]
+            new_x = [torch.randn(n, mixer.conv_dim) for n in queries]
+            new_a = [torch.randn(n, mixer.num_heads) for n in queries]
+            new_b = [
+                torch.randn(n, mixer.num_householder * mixer.num_heads) for n in queries
+            ]
+            lengths = [c + n for c, n in zip(computed, queries)]
+            src_cols = live_cols
+            dst_cols = torch.tensor([(n - 1) // 16 for n in lengths], dtype=torch.int32)
+            group.migrate_live_slots(
+                idx_mapping=None,
+                src_cols=src_cols,
+                dst_cols=dst_cols,
+                initial_state_cols=src_cols,
+                num_reqs=2,
+            )
+            meta = metadata(lengths, queries, [False, step == 0], previous_accepted)
+            x, a, b = map(torch.cat, (new_x, new_a, new_b))
+            before = [t.clone() for t in (*mixer.kv_cache, *rings)]
+            result = run(meta, x, a, b)
+            if capture and step > 0:
+                for tensor, saved in zip((*mixer.kv_cache, *rings), before):
+                    tensor.copy_(saved)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = run(meta, x, a, b)
+                for tensor, saved in zip((*mixer.kv_cache, *rings), before):
+                    tensor.copy_(saved)
+                graph.replay()
+                torch.testing.assert_close(captured, result, atol=0, rtol=0)
+            accepts = [1 + step % 3, queries[1] if step == 0 else 1 + step % 2]
+            expected = []
+            offset = 0
+            for row in range(2):
+                full = [
+                    torch.cat(pair)
+                    for pair in zip(
+                        (histories[row], gates_a[row], gates_b[row]),
+                        (new_x[row], new_a[row], new_b[row]),
+                    )
+                ]
+                ref, states = oracle(*full)
+                torch.testing.assert_close(
+                    result[offset : offset + queries[row]].float(),
+                    ref[-queries[row] :],
+                    atol=0.004,
+                    rtol=0.06,
+                    msg=lambda message,
+                    step=step,
+                    row=row: f"step={step}, row={row}: {message}",
+                )
+                histories[row], gates_a[row], gates_b[row] = [
+                    t[: computed[row] + accepts[row]] for t in full
+                ]
+                expected.append(states[computed[row] + accepts[row] - 1])
+                offset += queries[row]
+            group.postprocess(
+                idx_mapping=None,
+                query_metadata=torch.tensor(
+                    [0, queries[0], sum(queries)], dtype=torch.int32
+                ),
+                query_metadata_is_cumulative=True,
+                num_computed_tokens=torch.tensor(computed, dtype=torch.int32),
+                num_computed_is_post_step=False,
+                num_accepted_tokens=torch.tensor(accepts, dtype=torch.int32),
+                is_prefilling=torch.tensor([False, step == 0], dtype=torch.bool),
+                live_cols=dst_cols,
+                num_reqs=2,
+            )
+            group.materialize()
+            live = table.gather(1, dst_cols.long()[:, None]).flatten()
+            gdp_replayssm_materialize(
+                mixer.kv_cache[1],
+                tuple(rings),
+                live,
+                torch.tensor([18, 19], dtype=torch.int32),
+                mixer._replayssm_ring_start[live],
+                mixer._replayssm_prev_num_accepted[live],
+            )
+            torch.testing.assert_close(
+                mixer.kv_cache[1][18:20], torch.stack(expected), atol=0.01, rtol=0.07
+            )
+            live_cols = dst_cols
+            previous_accepted = torch.tensor(
+                [accepts[0], 1 if step == 0 else accepts[1]], dtype=torch.int32
+            )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "mamba, cache, error",
+    [
+        ({"backend": "triton"}, {}, "requires --mamba-backend flashinfer"),
+        (
+            {"backend": "flashinfer", "enable_stochastic_rounding": True},
+            {"mamba_ssm_cache_dtype": "float16"},
+            "requires deterministic FP32 state",
+        ),
+        (
+            {"backend": "flashinfer"},
+            {"mamba_ssm_cache_dtype": "float16"},
+            "requires FP32 SSM state",
+        ),
+    ],
+)
+def test_gdp_replay_rejects_incompatible_state_contract(tmp_path, mamba, cache, error):
+    from vllm.config import CacheConfig
+    from vllm.config.mamba import MambaConfig
+
+    mc = _save_config(tmp_path, _config(layer_types=["linear_attention"]))
+    with pytest.raises(ValueError, match=error):
+        VllmConfig(
+            model_config=mc,
+            cache_config=CacheConfig(use_replayssm=True, **cache),
+            mamba_config=MambaConfig(**mamba),
+        )

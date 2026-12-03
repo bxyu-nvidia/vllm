@@ -129,6 +129,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.gdp_attn import GDPAttentionMetadataBuilder
 from vllm.v1.attention.backends.linear_attn import (
     BailingLinearAttentionMetadataBuilder,
 )
@@ -2555,6 +2556,7 @@ class GPUModelRunner(
                 (
                     Mamba2AttentionMetadataBuilder,
                     GDNAttentionMetadataBuilder,
+                    GDPAttentionMetadataBuilder,
                     BailingLinearAttentionMetadataBuilder,
                     ShortConvAttentionMetadataBuilder,
                 ),

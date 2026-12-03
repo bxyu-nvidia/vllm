@@ -1163,13 +1163,11 @@ def share_replayssm_ring_trackers(
     Tracker mutation is model-owned and runs once after the step; layer forwards
     only consume the shared values.
     """
-    replayssm_mixers: dict[str, MambaMixer2] = {}
+    replayssm_mixers: dict[str, MambaBase] = {}
     for layer_name in ordered_layer_names:
         layer = forward_context[layer_name]
-        if (
-            isinstance(layer, MambaMixer2)
-            and layer.use_replayssm
-            and layer.use_flashinfer_replayssm
+        if isinstance(layer, MambaBase) and getattr(
+            layer, "use_flashinfer_replayssm", False
         ):
             replayssm_mixers[layer_name] = layer
 

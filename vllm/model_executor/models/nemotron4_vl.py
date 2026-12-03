@@ -51,7 +51,14 @@ from vllm.transformers_utils.processors.nemotron4 import (
 )
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
-from .interfaces import IsHybrid, MultiModalEmbeddings, SupportsMultiModal, SupportsPP
+from .interfaces import (
+    IsHybrid,
+    MultiModalEmbeddings,
+    SupportsMambaPrefixCaching,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsReplaySSM,
+)
 from .mistral3 import (
     Mistral3DummyInputsBuilder,
     Mistral3MultiModalProcessor,
@@ -1152,7 +1159,12 @@ class Nemotron4MultiModalProjector(Mistral3MultiModalProjector):
     dummy_inputs=Nemotron4DummyInputsBuilder,
 )
 class Nemotron4ForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsPP, IsHybrid
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    IsHybrid,
+    SupportsMambaPrefixCaching,
+    SupportsReplaySSM,
 ):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
