@@ -12,6 +12,10 @@ from vllm.config import ModelConfig, ParallelConfig, VllmConfig, set_current_vll
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import SpeculativeConfig
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+    RoutedExpertsCapturer,
+    bind_routed_experts_capturer,
+)
 from vllm.model_executor.model_loader.reload import (
     finalize_layerwise_reload,
     initialize_layerwise_reload,
@@ -251,22 +255,51 @@ def test_online_moe_loads_checkpoint_weights_and_refits(
         torch.testing.assert_close(scores, expected_scores)
         initial = moe(routed, shared)
         assert torch.isfinite(initial).all()
+        capturer = RoutedExpertsCapturer(32, vc)
+        bind_routed_experts_capturer(moe, capturer)
+        torch.testing.assert_close(moe(routed, shared), initial, atol=0, rtol=0)
+        torch.testing.assert_close(
+            capturer.snapshot_routing_data(17)[:, 0].long(), ids.long()
+        )
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = moe(routed, shared)
         pointers = {name: value.data_ptr() for name, value in moe.named_parameters()}
-        initialize_layerwise_reload(moe)
-        updated = {name: value * 0.6 for name, value in checkpoint.items()}
-        moe.load_weights(updated.items())
-        finalize_layerwise_reload(moe, mc)
-        experts.quant_method.finalize_weight_reload(experts)
-        assert pointers == {
-            name: value.data_ptr() for name, value in moe.named_parameters()
-        }
-        graph.replay()
-        actual = moe(routed, shared)
-        torch.testing.assert_close(captured, actual, atol=0, rtol=0)
-        assert not torch.equal(initial, actual)
+        capture_pointer = capturer.device_buffer.data_ptr()
+        for scale in (0.6, 1.3):
+            initialize_layerwise_reload(moe)
+            updated = {name: value * scale for name, value in checkpoint.items()}
+            # Move selection across refits so stale captured routes cannot pass.
+            updated["gate.e_score_correction_bias"] = torch.tensor(
+                [0.0, 2.0, 3.0, 0.0] if scale < 1 else [3.0, 0.0, 0.0, 2.0],
+                device="cuda",
+                dtype=torch.float32,
+            )
+            moe.load_weights(updated.items())
+            finalize_layerwise_reload(moe, mc)
+            experts.quant_method.finalize_weight_reload(experts)
+            assert pointers == {
+                name: value.data_ptr() for name, value in moe.named_parameters()
+            }
+            assert capturer.device_buffer.data_ptr() == capture_pointer
+            capturer.device_buffer.fill_(-1)
+            graph.replay()
+            recorded = capturer.snapshot_routing_data(17).clone()
+            assert (capturer.device_buffer[17:] == -1).all()
+            actual = moe(routed, shared)
+            torch.testing.assert_close(captured, actual, atol=0, rtol=0)
+            assert not torch.equal(initial, actual)
+            logits, _ = moe.gate(routed)
+            selection = logits if bias_space == "logit" else logits.sigmoid()
+            expected = (
+                (selection + updated["gate.e_score_correction_bias"])
+                .topk(config.num_experts_per_tok, dim=-1)
+                .indices
+            )
+            torch.testing.assert_close(
+                recorded[:, 0].long().sort(-1).values,
+                expected.sort(-1).values,
+            )
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
