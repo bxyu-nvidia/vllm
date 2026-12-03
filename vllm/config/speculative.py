@@ -45,6 +45,7 @@ MTPModelTypes = Literal[
     "glm_ocr_mtp",
     "ernie_mtp",
     "nemotron_h_mtp",
+    "nemotron4_mtp",
     "exaone_moe_mtp",
     "exaone4_5_mtp",
     "qwen3_next_mtp",
@@ -818,9 +819,18 @@ class SpeculativeConfig:
         if hf_config.architectures[0] in (
             "NemotronH_Super_Omni_Reasoning_V3",
             "NemotronH_Omni_Reasoning_V3",
+            "Nemotron4ForConditionalGeneration",
         ):
-            # Promote VLM's text_config so MTP detection below fires correctly
+            # Keep checkpoint quantization metadata when promoting the text config.
+            is_nt4 = hf_config.architectures[0] == "Nemotron4ForConditionalGeneration"
+            quant = getattr(hf_config, "quantization_config", None)
             hf_config = hf_config.text_config
+            if (
+                is_nt4
+                and quant is not None
+                and getattr(hf_config, "quantization_config", None) is None
+            ):
+                hf_config.quantization_config = quant
 
         if (
             hf_config.model_type in {"nemotron_h", "nemotron_h_puzzle"}
@@ -833,6 +843,19 @@ class SpeculativeConfig:
             n_predict = getattr(hf_config, "num_nextn_predict_layers", 1)
             hf_config.update(
                 {"n_predict": n_predict, "architectures": ["NemotronHMTPModel"]}
+            )
+
+        if (
+            hf_config.model_type == "nemotron4_text"
+            and getattr(hf_config, "num_nextn_predict_layers", 0) > 0
+        ):
+            hf_config.model_type = "nemotron4_mtp"
+        if hf_config.model_type == "nemotron4_mtp":
+            hf_config.update(
+                {
+                    "n_predict": hf_config.num_nextn_predict_layers,
+                    "architectures": ["Nemotron4MTPModel"],
+                }
             )
 
         if hf_config.model_type == "qwen3_next":
@@ -1306,6 +1329,14 @@ class SpeculativeConfig:
                     max_model_len=self.max_model_len,  # type: ignore[arg-type]
                     spec_target_max_model_len=self.target_model_config.max_model_len,
                     quantization=self.quantization,
+                    quantization_config=(
+                        copy.deepcopy(self.target_model_config.quantization_config)
+                        if self.method == "mtp"
+                        and self.quantization == "online"
+                        and self.target_model_config.hf_text_config.model_type
+                        == "nemotron4_text"
+                        else None
+                    ),
                     enforce_eager=self.target_model_config.enforce_eager,
                     max_logprobs=self.target_model_config.max_logprobs,
                     hf_overrides=draft_hf_overrides,
@@ -1493,6 +1524,15 @@ class SpeculativeConfig:
                     elif (
                         self.num_speculative_tokens > n_predict
                         and self.num_speculative_tokens % n_predict != 0
+                        and not (
+                            self.draft_model_config.hf_config.model_type
+                            == "nemotron4_mtp"
+                            and getattr(
+                                self.draft_model_config.hf_config,
+                                "mtp_use_repeated_layer",
+                                False,
+                            )
+                        )
                     ):
                         # Ensure divisibility for MTP module reuse.
                         raise ValueError(
@@ -1981,6 +2021,11 @@ class SpeculativeConfig:
 
     def use_multi_module_mtp(self) -> bool:
         if self.method != "mtp" or self.draft_model_config is None:
+            return False
+        hf_config = self.draft_model_config.hf_config
+        if hf_config.model_type == "nemotron4_mtp" and getattr(
+            hf_config, "mtp_use_repeated_layer", False
+        ):
             return False
         num_mtp_layers = getattr(
             self.draft_model_config.hf_config, "num_nextn_predict_layers", 1

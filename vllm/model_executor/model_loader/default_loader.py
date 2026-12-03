@@ -497,6 +497,10 @@ class DefaultModelLoader(BaseModelLoader):
 
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 
+        validator = getattr(model, "validate_checkpoint_weights", None)
+        if validator is not None and loaded_weights is not None:
+            validator(loaded_weights)
+
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(
             "Loading weights took %.2f seconds",

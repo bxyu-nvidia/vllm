@@ -111,6 +111,8 @@ LayerBlockType = Literal["attention", "linear_attention", "mamba"]
 _ATTENTION_LAYER_TYPES = frozenset(
     {
         "full_attention",
+        "attn",
+        "shortcut_moe_attn",
         "indexed_attention",
         # TODO: Delete below once Transformers 5.18.0 is the minimum required version.
         "deepseek_sparse_attention",
@@ -1765,7 +1767,8 @@ class ModelConfig:
                     )
                 elif block_type == "linear_attention":
                     return sum(
-                        t == "linear_attention" for t in layer_types_value[start:end]
+                        t in ("linear_attention", "shortcut_moe_gdp")
+                        for t in layer_types_value[start:end]
                     )
                 else:
                     return sum(t == block_type for t in layer_types_value[start:end])

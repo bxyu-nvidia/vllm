@@ -52,6 +52,22 @@ def is_conv_state_dim_first() -> bool:
 
 class MambaStateDtypeCalculator:
     @classmethod
+    def gated_delta_product_state_dtype(
+        cls,
+        model_dtype: ModelDType | torch.dtype,
+        mamba_cache_dtype: MambaDType,
+        mamba_ssm_cache_dtype: MambaDType = "auto",
+    ) -> tuple[torch.dtype, torch.dtype]:
+        """The GDP kernels read and write the recurrent state in float32."""
+        conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
+        if mamba_ssm_cache_dtype not in ("auto", "float32"):
+            raise ValueError(
+                "Gated DeltaProduct recurrent state supports only auto and "
+                f"float32; got {mamba_ssm_cache_dtype}"
+            )
+        return (conv_state_dtype, torch.float32)
+
+    @classmethod
     def linear_attention_state_dtype(
         cls,
         model_dtype: ModelDType | torch.dtype,
@@ -156,6 +172,40 @@ class MambaStateDtypeCalculator:
 
 
 class MambaStateShapeCalculator:
+    @classmethod
+    def gated_delta_product_state_shape(
+        cls,
+        tp_world_size: int,
+        num_k_heads: int,
+        num_v_heads: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        conv_kernel_size: int,
+        num_householder: int,
+        num_spec: int = 0,
+    ):
+        """GDP takes `num_householder` delta steps per token.
+
+        Keys and values are projected per householder, so the conv widens; the
+        recurrent state is a rank-`num_householder` transition of the same
+        matrix and keeps the gated delta net shape.
+        """
+        conv_dim = (
+            head_k_dim * num_k_heads * (1 + num_householder)
+            + head_v_dim * num_v_heads * num_householder
+        )
+        conv_state_shape = cls._orient_conv_shape(
+            divide(conv_dim, tp_world_size),
+            conv_kernel_size - 1 + num_spec,
+        )
+
+        temporal_state_shape = (
+            divide(num_v_heads, tp_world_size),
+            head_v_dim,
+            head_k_dim,
+        )
+        return conv_state_shape, temporal_state_shape
+
     @classmethod
     def linear_attention_state_shape(
         cls,
