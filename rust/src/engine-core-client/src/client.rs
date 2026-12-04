@@ -644,6 +644,7 @@ impl EngineCoreClient {
             lora_name,
             data_parallel_rank,
             stream_interval,
+            req.prompt_token_ids.as_ref().map_or(0, Vec::len),
         )?;
 
         // Construct the output stream first before actually sending the request to the engine.

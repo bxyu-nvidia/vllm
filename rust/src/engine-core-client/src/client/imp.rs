@@ -115,12 +115,19 @@ impl ClientInner {
         lora_name: Option<String>,
         data_parallel_rank: Option<u32>,
         stream_interval: NonZeroU32,
+        prompt_tokens: usize,
     ) -> Result<(EngineId, OutputReceiver)> {
         let mut registry = self.request_reg.lock();
         if registry.is_closed() {
             return Err(self.closed_error());
         }
-        registry.register(request_id, lora_name, data_parallel_rank, stream_interval)
+        registry.register(
+            request_id,
+            lora_name,
+            data_parallel_rank,
+            stream_interval,
+            prompt_tokens,
+        )
     }
 
     /// Allocate the next utility `call_id` and register its waiting receiver.

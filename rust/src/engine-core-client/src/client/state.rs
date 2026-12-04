@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::oneshot;
-use tracing::trace;
+use tracing::{info, trace};
 
 use crate::EngineId;
 use crate::client::output_channel::output_channel;
@@ -18,6 +18,18 @@ use crate::protocol::stats::SchedulerStats;
 use crate::protocol::utility::UtilityOutput;
 use crate::transport::ConnectedEngine;
 
+/// When set to a request count `slack`, the engine is chosen by the prompt
+/// tokens of its in-flight requests among the engines whose routing score is at
+/// most `slack` above the lowest. Data-parallel engines step in lockstep, so the
+/// engine holding the longest contexts sets every step's attention time; slack
+/// bounds how far request counts (and so CUDA graph padding) may drift apart.
+/// `0` only breaks ties. Unset keeps routing by score alone.
+const ROUTE_BY_CONTEXT_TOKENS_ENV: &str = "VLLM_RS_ROUTE_BY_CONTEXT_TOKENS";
+
+/// With context routing on, log each engine's in-flight requests and prompt
+/// tokens once per this many admissions.
+const CONTEXT_ROUTING_LOG_INTERVAL: u64 = 2000;
+
 pub type UtilitySender = oneshot::Sender<Result<UtilityOutput>>;
 pub type UtilityReceiver = oneshot::Receiver<Result<UtilityOutput>>;
 
@@ -27,6 +39,7 @@ struct TrackedRequest {
     engine_id: EngineId,
     lora: Option<LoraRequestState>,
     admission_stats_generation: Option<u64>,
+    prompt_tokens: usize,
 }
 
 /// Frontend-side view of one LoRA request's scheduling phase.
@@ -76,6 +89,8 @@ struct EngineRoutingState {
     admitted_since_stats: usize,
     /// Identifies admissions made after the latest scheduler snapshot.
     stats_generation: u64,
+    /// Prompt tokens of the requests counted in `inflight`.
+    inflight_prompt_tokens: usize,
 }
 
 impl EngineRoutingState {
@@ -93,8 +108,9 @@ impl EngineRoutingState {
     }
 
     /// Record one request admitted to this engine.
-    fn record_admission(&mut self) -> Option<u64> {
+    fn record_admission(&mut self, prompt_tokens: usize) -> Option<u64> {
         self.inflight += 1;
+        self.inflight_prompt_tokens += prompt_tokens;
         if self.last_scheduler_stats.is_some() {
             self.admitted_since_stats += 1;
             return Some(self.stats_generation);
@@ -104,8 +120,9 @@ impl EngineRoutingState {
 
     /// Record one request removed from this engine. Its admission is dropped
     /// from `admitted_since_stats` only if no newer snapshot has reset that count.
-    fn record_removal(&mut self, admission_stats_generation: Option<u64>) {
+    fn record_removal(&mut self, admission_stats_generation: Option<u64>, prompt_tokens: usize) {
         self.inflight -= 1;
+        self.inflight_prompt_tokens -= prompt_tokens;
         if admission_stats_generation == Some(self.stats_generation) {
             self.admitted_since_stats -= 1;
         }
@@ -135,6 +152,11 @@ pub struct RequestRegistry {
     requests: HashMap<String, TrackedRequest>,
     active_lora_requests: usize,
     routing_per_engine: BTreeMap<EngineId, EngineRoutingState>,
+    /// Routing-score slack within which engines are chosen by in-flight prompt
+    /// tokens; `None` routes by score alone. See [`ROUTE_BY_CONTEXT_TOKENS_ENV`].
+    context_routing_slack: Option<usize>,
+    /// Admissions so far, for [`CONTEXT_ROUTING_LOG_INTERVAL`].
+    num_admissions: u64,
 }
 
 impl RequestRegistry {
@@ -147,6 +169,12 @@ impl RequestRegistry {
                 .iter()
                 .map(|engine| (engine.engine_id.clone(), EngineRoutingState::default()))
                 .collect(),
+            context_routing_slack: std::env::var(ROUTE_BY_CONTEXT_TOKENS_ENV).ok().map(|value| {
+                value.trim().parse().unwrap_or_else(|_| {
+                    panic!("{ROUTE_BY_CONTEXT_TOKENS_ENV} must be a request count, got {value:?}")
+                })
+            }),
+            num_admissions: 0,
         }
     }
 
@@ -156,6 +184,8 @@ impl RequestRegistry {
     /// When `data_parallel_rank` is provided, the request is routed directly to
     /// the engine at that rank index, bypassing load balancing. Otherwise
     /// the engine with the lowest routing score is chosen.
+    /// `prompt_tokens` is the request's prompt length, used to choose among
+    /// engines when [`ROUTE_BY_CONTEXT_TOKENS_ENV`] is set.
     ///
     /// `stream_interval` sets how many new tokens the channel batches into one
     /// delivery after the first output; see [`OutputSender::send`].
@@ -165,6 +195,7 @@ impl RequestRegistry {
         lora_name: Option<String>,
         data_parallel_rank: Option<u32>,
         stream_interval: NonZeroU32,
+        prompt_tokens: usize,
     ) -> Result<(EngineId, OutputReceiver)> {
         if self.requests.contains_key(&request_id) {
             return Err(Error::DuplicateRequestId { request_id });
@@ -183,7 +214,21 @@ impl RequestRegistry {
             .routing_per_engine
             .get_mut(&engine_id)
             .expect("request registry must track all known engines");
-        let admission_stats_generation = state.record_admission();
+        let admission_stats_generation = state.record_admission(prompt_tokens);
+        self.num_admissions += 1;
+        if self.context_routing_slack.is_some()
+            && self.num_admissions % CONTEXT_ROUTING_LOG_INTERVAL == 0
+        {
+            let load: Vec<_> = self
+                .routing_per_engine
+                .values()
+                .map(|state| (state.routing_score(), state.inflight_prompt_tokens))
+                .collect();
+            info!(
+                admissions = self.num_admissions,
+                "context routing: per-engine (routing score, in-flight prompt tokens) {load:?}"
+            );
+        }
 
         self.requests.insert(
             request_id,
@@ -192,6 +237,7 @@ impl RequestRegistry {
                 engine_id: engine_id.clone(),
                 lora,
                 admission_stats_generation,
+                prompt_tokens,
             },
         );
 
@@ -213,10 +259,23 @@ impl RequestRegistry {
                 });
         }
 
-        Ok(self
-            .routing_per_engine
-            .iter()
-            .min_by_key(|(_, state)| state.routing_score())
+        let engines = self.routing_per_engine.iter();
+        let chosen = match self.context_routing_slack {
+            None => engines.min_by_key(|(_, state)| state.routing_score()),
+            Some(slack) => {
+                let max_score = self
+                    .routing_per_engine
+                    .values()
+                    .map(EngineRoutingState::routing_score)
+                    .min()
+                    .expect("request registry must contain at least one engine")
+                    .saturating_add(slack);
+                engines
+                    .filter(|(_, state)| state.routing_score() <= max_score)
+                    .min_by_key(|(_, state)| (state.inflight_prompt_tokens, state.routing_score()))
+            }
+        };
+        Ok(chosen
             .map(|(engine_id, _)| engine_id.clone())
             .expect("request registry must contain at least one engine"))
     }
@@ -387,7 +446,7 @@ impl RequestRegistry {
         self.routing_per_engine
             .get_mut(&tracked.engine_id)
             .expect("request registry must track all known engines")
-            .record_removal(tracked.admission_stats_generation);
+            .record_removal(tracked.admission_stats_generation, tracked.prompt_tokens);
         Some((tracked.sender, tracked.engine_id))
     }
 
@@ -559,9 +618,10 @@ mod tests {
     #[test]
     fn registry_rejects_duplicate_request_ids() {
         let mut registry = RequestRegistry::new(&[connected_engine(EngineId::from(b"engine-0"))]);
-        registry.register("req-1".to_string(), None, None, NonZeroU32::MIN).unwrap();
-        let error =
-            registry.register("req-1".to_string(), None, None, NonZeroU32::MIN).unwrap_err();
+        registry.register("req-1".to_string(), None, None, NonZeroU32::MIN, 0).unwrap();
+        let error = registry
+            .register("req-1".to_string(), None, None, NonZeroU32::MIN, 0)
+            .unwrap_err();
         assert!(matches!(
             error,
             crate::error::Error::DuplicateRequestId { request_id } if request_id == "req-1"
@@ -571,7 +631,7 @@ mod tests {
     #[test]
     fn registry_removes_finished_request_on_output() {
         let mut registry = RequestRegistry::new(&[connected_engine(EngineId::from(b"engine-0"))]);
-        registry.register("req-1".to_string(), None, None, NonZeroU32::MIN).unwrap();
+        registry.register("req-1".to_string(), None, None, NonZeroU32::MIN, 0).unwrap();
 
         let unrouted = registry.send_output(stream_output(EngineCoreOutput {
             request_id: "req-1".to_string(),
@@ -601,7 +661,13 @@ mod tests {
     fn registry_abort_delivers_held_back_outputs_before_terminal_output() {
         let mut registry = RequestRegistry::new(&[connected_engine(EngineId::from(b"engine-0"))]);
         let (_, mut receiver) = registry
-            .register("req-1".to_string(), None, None, NonZeroU32::new(4).unwrap())
+            .register(
+                "req-1".to_string(),
+                None,
+                None,
+                NonZeroU32::new(4).unwrap(),
+                0,
+            )
             .unwrap();
 
         for token_id in 1..=3 {
@@ -661,9 +727,12 @@ mod tests {
                 Some("adapter-a".to_string()),
                 None,
                 NonZeroU32::MIN,
+                0,
             )
             .unwrap();
-        registry.register("req-plain".to_string(), None, None, NonZeroU32::MIN).unwrap();
+        registry
+            .register("req-plain".to_string(), None, None, NonZeroU32::MIN, 0)
+            .unwrap();
 
         // Registered but not yet scheduled: counted as waiting. The non-LoRA
         // request never shows up.
@@ -715,6 +784,7 @@ mod tests {
                 Some("adapter-a".to_string()),
                 None,
                 NonZeroU32::MIN,
+                0,
             )
             .unwrap();
         registry
@@ -723,6 +793,7 @@ mod tests {
                 Some("adapter-a".to_string()),
                 None,
                 NonZeroU32::MIN,
+                0,
             )
             .unwrap();
         registry
@@ -731,6 +802,7 @@ mod tests {
                 Some("adapter-b".to_string()),
                 None,
                 NonZeroU32::MIN,
+                0,
             )
             .unwrap();
 
@@ -754,7 +826,9 @@ mod tests {
     fn registry_counts_only_active_lora_requests() {
         let mut registry = RequestRegistry::new(&[connected_engine(EngineId::from(b"engine-0"))]);
 
-        registry.register("req-plain".to_string(), None, None, NonZeroU32::MIN).unwrap();
+        registry
+            .register("req-plain".to_string(), None, None, NonZeroU32::MIN, 0)
+            .unwrap();
         assert_eq!(registry.active_lora_requests(), 0);
         assert_eq!(
             registry.lora_adapter_states(),
@@ -767,6 +841,7 @@ mod tests {
                 Some("adapter-a".to_string()),
                 None,
                 NonZeroU32::MIN,
+                0,
             )
             .unwrap();
         registry
@@ -775,6 +850,7 @@ mod tests {
                 Some("adapter-b".to_string()),
                 None,
                 NonZeroU32::MIN,
+                0,
             )
             .unwrap();
         assert_eq!(registry.active_lora_requests(), 2);
@@ -802,6 +878,7 @@ mod tests {
                 Some("adapter-a".to_string()),
                 None,
                 NonZeroU32::MIN,
+                0,
             )
             .unwrap();
 
@@ -823,6 +900,7 @@ mod tests {
                 Some("adapter-a".to_string()),
                 None,
                 NonZeroU32::MIN,
+                0,
             )
             .unwrap();
 
@@ -837,8 +915,8 @@ mod tests {
     #[test]
     fn registry_closes_all_requests_on_failure() {
         let mut registry = RequestRegistry::new(&[connected_engine(EngineId::from(b"engine-0"))]);
-        registry.register("req-1".to_string(), None, None, NonZeroU32::MIN).unwrap();
-        registry.register("req-2".to_string(), None, None, NonZeroU32::MIN).unwrap();
+        registry.register("req-1".to_string(), None, None, NonZeroU32::MIN, 0).unwrap();
+        registry.register("req-2".to_string(), None, None, NonZeroU32::MIN, 0).unwrap();
 
         let senders = registry.close();
 
@@ -855,11 +933,11 @@ mod tests {
             connected_engine(engine_1.clone()),
         ]);
         let (chosen_0, _) =
-            registry.register("req-1".to_string(), None, None, NonZeroU32::MIN).unwrap();
+            registry.register("req-1".to_string(), None, None, NonZeroU32::MIN, 0).unwrap();
         let (chosen_1, _) =
-            registry.register("req-2".to_string(), None, None, NonZeroU32::MIN).unwrap();
+            registry.register("req-2".to_string(), None, None, NonZeroU32::MIN, 0).unwrap();
         let (chosen_0_again, _) =
-            registry.register("req-3".to_string(), None, None, NonZeroU32::MIN).unwrap();
+            registry.register("req-3".to_string(), None, None, NonZeroU32::MIN, 0).unwrap();
 
         assert_eq!(chosen_0, engine_0);
         assert_eq!(chosen_1, engine_1);
@@ -887,11 +965,11 @@ mod tests {
         ]);
 
         let (chosen_0, _) =
-            registry.register("req-1".to_string(), None, None, NonZeroU32::MIN).unwrap();
+            registry.register("req-1".to_string(), None, None, NonZeroU32::MIN, 0).unwrap();
         let (chosen_1, _) =
-            registry.register("req-2".to_string(), None, None, NonZeroU32::MIN).unwrap();
+            registry.register("req-2".to_string(), None, None, NonZeroU32::MIN, 0).unwrap();
         let (chosen_0_again, _) =
-            registry.register("req-3".to_string(), None, None, NonZeroU32::MIN).unwrap();
+            registry.register("req-3".to_string(), None, None, NonZeroU32::MIN, 0).unwrap();
 
         assert_eq!(chosen_0, engine_0);
         assert_eq!(chosen_1, engine_1);
@@ -961,8 +1039,9 @@ mod tests {
             }
         ));
 
-        let (chosen, _) =
-            registry.register("req-stats".to_string(), None, None, NonZeroU32::MIN).unwrap();
+        let (chosen, _) = registry
+            .register("req-stats".to_string(), None, None, NonZeroU32::MIN, 0)
+            .unwrap();
         assert_eq!(chosen, engine_1);
     }
 
@@ -978,7 +1057,13 @@ mod tests {
                 for index in 0..running {
                     let request_id = format!("old-{rank}-{index}");
                     registry
-                        .register(request_id.clone(), None, Some(rank as u32), NonZeroU32::MIN)
+                        .register(
+                            request_id.clone(),
+                            None,
+                            Some(rank as u32),
+                            NonZeroU32::MIN,
+                            0,
+                        )
                         .unwrap();
                     old_requests.push(request_id);
                 }
@@ -994,8 +1079,9 @@ mod tests {
 
             let mut distribution = [0; 2];
             for index in 0..14 {
-                let (engine, _) =
-                    registry.register(format!("new-{index}"), None, None, NonZeroU32::MIN).unwrap();
+                let (engine, _) = registry
+                    .register(format!("new-{index}"), None, None, NonZeroU32::MIN, 0)
+                    .unwrap();
                 distribution[engine.engine_index().unwrap() as usize] += 1;
             }
             distributions.push(distribution);
@@ -1022,7 +1108,7 @@ mod tests {
             }
             let request_id = format!("req-{index}");
             let (engine, _) =
-                registry.register(request_id.clone(), None, None, NonZeroU32::MIN).unwrap();
+                registry.register(request_id.clone(), None, None, NonZeroU32::MIN, 0).unwrap();
             chosen.push(engine.engine_index().unwrap());
             drop(registry.finish_many(&[request_id]));
         }
@@ -1048,14 +1134,15 @@ mod tests {
         );
         for index in 0..4 {
             registry
-                .register(format!("pinned-{index}"), None, Some(0), NonZeroU32::MIN)
+                .register(format!("pinned-{index}"), None, Some(0), NonZeroU32::MIN, 0)
                 .unwrap();
         }
 
         // Even unchanged counts replace the optimistic estimate for that engine.
         registry.apply_scheduler_counts(0, snapshot);
-        let (after_refresh, _) =
-            registry.register("after-refresh".into(), None, None, NonZeroU32::MIN).unwrap();
+        let (after_refresh, _) = registry
+            .register("after-refresh".into(), None, None, NonZeroU32::MIN, 0)
+            .unwrap();
         // An older, empty snapshot must not erase the five admitted requests.
         for rank in [0, 1] {
             registry.apply_scheduler_counts(
@@ -1067,7 +1154,7 @@ mod tests {
             );
         }
         let (after_empty, _) =
-            registry.register("after-empty".into(), None, None, NonZeroU32::MIN).unwrap();
+            registry.register("after-empty".into(), None, None, NonZeroU32::MIN, 0).unwrap();
         expect_test::expect!["(Some(0), Some(1))"].assert_eq(&format!(
             "{:?}",
             (after_refresh.engine_index(), after_empty.engine_index())
@@ -1088,11 +1175,12 @@ mod tests {
                 },
             );
         }
-        registry.register("pinned".into(), None, Some(9), NonZeroU32::MIN).unwrap();
+        registry.register("pinned".into(), None, Some(9), NonZeroU32::MIN, 0).unwrap();
         let mut chosen = Vec::new();
         for index in 0..3 {
-            let (engine, _) =
-                registry.register(format!("auto-{index}"), None, None, NonZeroU32::MIN).unwrap();
+            let (engine, _) = registry
+                .register(format!("auto-{index}"), None, None, NonZeroU32::MIN, 0)
+                .unwrap();
             chosen.push(engine.engine_index().unwrap());
         }
         expect_test::expect!["[2, 5, 2]"].assert_eq(&format!("{chosen:?}"));
@@ -1121,14 +1209,15 @@ mod tests {
         let mut finished_routes = Vec::new();
         for request_id in ["finished-1", "finished-2"].map(String::from) {
             let (engine_id, _) =
-                registry.register(request_id.clone(), None, None, NonZeroU32::MIN).unwrap();
+                registry.register(request_id.clone(), None, None, NonZeroU32::MIN, 0).unwrap();
 
             finished_routes.push(engine_id.engine_index());
             drop(registry.finish_many([&request_id]));
         }
 
-        let (live_engine, _) =
-            registry.register("live-request".into(), None, None, NonZeroU32::MIN).unwrap();
+        let (live_engine, _) = registry
+            .register("live-request".into(), None, None, NonZeroU32::MIN, 0)
+            .unwrap();
         expect_test::expect!["([Some(0), Some(0)], Some(0))"].assert_eq(&format!(
             "{:?}",
             (finished_routes, live_engine.engine_index())
@@ -1148,7 +1237,7 @@ mod tests {
         );
 
         // `old` is admitted before the next snapshot, which already counts it.
-        registry.register("old".into(), None, None, NonZeroU32::MIN).unwrap();
+        registry.register("old".into(), None, None, NonZeroU32::MIN, 0).unwrap();
         registry.apply_scheduler_counts(
             0,
             EngineLoadSnapshot {
@@ -1157,7 +1246,7 @@ mod tests {
             },
         );
         // `new` is admitted after that snapshot, so only it is counted on top.
-        registry.register("new".into(), None, None, NonZeroU32::MIN).unwrap();
+        registry.register("new".into(), None, None, NonZeroU32::MIN, 0).unwrap();
 
         // Removing `old` must not take back the admission counted for `new`.
         drop(registry.remove("old"));
@@ -1173,6 +1262,88 @@ mod tests {
     }
 
     #[test]
+    fn zero_slack_breaks_routing_ties_by_inflight_prompt_tokens() {
+        let engines = [
+            EngineId::from_engine_index(0),
+            EngineId::from_engine_index(1),
+        ];
+        let mut registry = RequestRegistry::new(&engines.clone().map(connected_engine));
+        registry.context_routing_slack = Some(0);
+
+        let route = |registry: &mut RequestRegistry, id: &str, prompt_tokens| {
+            let (engine, _) = registry
+                .register(id.into(), None, None, NonZeroU32::MIN, prompt_tokens)
+                .unwrap();
+            engine.engine_index().unwrap()
+        };
+        // Equal counts after each pair; the long prompt pulls the next pair's
+        // first request to the other engine.
+        let order = [
+            route(&mut registry, "a", 100_000),
+            route(&mut registry, "b", 1_000),
+            route(&mut registry, "c", 2_000),
+            route(&mut registry, "d", 3_000),
+        ];
+        // Finishing the long prompt frees engine 0's tokens again.
+        drop(registry.remove("a"));
+        let after_removal = route(&mut registry, "e", 5_000);
+        let tokens =
+            engines.map(|engine| registry.routing_per_engine[&engine].inflight_prompt_tokens);
+        expect_test::expect!["([0, 1, 1, 0], 0, [8000, 3000])"]
+            .assert_eq(&format!("{:?}", (order, after_removal, tokens)));
+    }
+
+    #[test]
+    fn routing_ignores_prompt_tokens_by_default() {
+        let engines = [
+            EngineId::from_engine_index(0),
+            EngineId::from_engine_index(1),
+        ];
+        let mut registry = RequestRegistry::new(&engines.clone().map(connected_engine));
+        registry.context_routing_slack = None;
+
+        let order = ["a", "b", "c"].map(|id| {
+            let prompt_tokens = if id == "a" { 100_000 } else { 1_000 };
+            let (engine, _) = registry
+                .register(id.into(), None, None, NonZeroU32::MIN, prompt_tokens)
+                .unwrap();
+            engine.engine_index().unwrap()
+        });
+        expect_test::expect!["[0, 1, 0]"].assert_eq(&format!("{order:?}"));
+    }
+
+    #[test]
+    fn slack_lets_fewer_inflight_prompt_tokens_outweigh_more_requests() {
+        let engines = [
+            EngineId::from_engine_index(0),
+            EngineId::from_engine_index(1),
+        ];
+        let mut registry = RequestRegistry::new(&engines.clone().map(connected_engine));
+        registry.context_routing_slack = Some(2);
+
+        let route = |registry: &mut RequestRegistry, id: &str, prompt_tokens| {
+            let (engine, _) = registry
+                .register(id.into(), None, None, NonZeroU32::MIN, prompt_tokens)
+                .unwrap();
+            engine.engine_index().unwrap()
+        };
+        // Engine 0 takes one long conversation; short ones then go to engine 1
+        // while its score is at most 2 (the slack) above engine 0's. Once it is
+        // 3 above, the next request goes back to engine 0 despite its larger
+        // token count.
+        let order = ["a", "b", "c", "d", "e", "f"].map(|id| {
+            let prompt_tokens = if id == "a" { 100_000 } else { 1_000 };
+            route(&mut registry, id, prompt_tokens)
+        });
+        let load = engines.map(|engine| {
+            let state = &registry.routing_per_engine[&engine];
+            (state.routing_score(), state.inflight_prompt_tokens)
+        });
+        expect_test::expect!["([0, 1, 1, 1, 1, 0], [(2, 101000), (4, 4000)])"]
+            .assert_eq(&format!("{:?}", (order, load)));
+    }
+
+    #[test]
     fn register_with_data_parallel_rank_routes_to_specified_engine() {
         let engine_0 = EngineId::from_engine_index(0);
         let engine_1 = EngineId::from_engine_index(1);
@@ -1184,18 +1355,21 @@ mod tests {
         ]);
 
         // Explicitly target rank 2 (third engine).
-        let (chosen, _) =
-            registry.register("req-1".to_string(), None, Some(2), NonZeroU32::MIN).unwrap();
+        let (chosen, _) = registry
+            .register("req-1".to_string(), None, Some(2), NonZeroU32::MIN, 0)
+            .unwrap();
         assert_eq!(chosen, engine_2);
 
         // Explicitly target rank 0 (first engine).
-        let (chosen, _) =
-            registry.register("req-2".to_string(), None, Some(0), NonZeroU32::MIN).unwrap();
+        let (chosen, _) = registry
+            .register("req-2".to_string(), None, Some(0), NonZeroU32::MIN, 0)
+            .unwrap();
         assert_eq!(chosen, engine_0);
 
         // Explicitly target rank 1.
-        let (chosen, _) =
-            registry.register("req-3".to_string(), None, Some(1), NonZeroU32::MIN).unwrap();
+        let (chosen, _) = registry
+            .register("req-3".to_string(), None, Some(1), NonZeroU32::MIN, 0)
+            .unwrap();
         assert_eq!(chosen, engine_1);
     }
 
@@ -1209,12 +1383,15 @@ mod tests {
         ]);
 
         // Load-balance: first two go to engine_0 and engine_1.
-        registry.register("req-lb-0".to_string(), None, None, NonZeroU32::MIN).unwrap();
+        registry
+            .register("req-lb-0".to_string(), None, None, NonZeroU32::MIN, 0)
+            .unwrap();
 
         // Now engine_0 has 1 in-flight. Without dp_rank, next would go to engine_1.
         // But with dp_rank=0, it should still go to engine_0.
-        let (chosen, _) =
-            registry.register("req-dp".to_string(), None, Some(0), NonZeroU32::MIN).unwrap();
+        let (chosen, _) = registry
+            .register("req-dp".to_string(), None, Some(0), NonZeroU32::MIN, 0)
+            .unwrap();
         assert_eq!(chosen, engine_0);
     }
 
@@ -1226,7 +1403,7 @@ mod tests {
         ]);
 
         let error = registry
-            .register("req-1".to_string(), None, Some(2), NonZeroU32::MIN)
+            .register("req-1".to_string(), None, Some(2), NonZeroU32::MIN, 0)
             .unwrap_err();
         assert!(matches!(
             error,
@@ -1242,12 +1419,13 @@ mod tests {
         let engine_3 = EngineId::from_engine_index(3);
         let mut registry = RequestRegistry::new(&[connected_engine(engine_3.clone())]);
 
-        let (chosen, _) =
-            registry.register("req-ok".to_string(), None, Some(3), NonZeroU32::MIN).unwrap();
+        let (chosen, _) = registry
+            .register("req-ok".to_string(), None, Some(3), NonZeroU32::MIN, 0)
+            .unwrap();
         assert_eq!(chosen, engine_3);
 
         let error = registry
-            .register("req-bad".to_string(), None, Some(0), NonZeroU32::MIN)
+            .register("req-bad".to_string(), None, Some(0), NonZeroU32::MIN, 0)
             .unwrap_err();
         assert!(matches!(
             error,
