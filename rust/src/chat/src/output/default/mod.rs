@@ -118,7 +118,7 @@ impl DefaultChatOutputProcessor {
             parser
         } else {
             let tool_parsing_enabled = request.tool_parsing_enabled();
-            let tool_parser = if tool_parsing_enabled {
+            let mut tool_parser = if tool_parsing_enabled {
                 Some(Self::resolve_tool_parser(
                     request.tools(),
                     model_id,
@@ -127,8 +127,22 @@ impl DefaultChatOutputProcessor {
             } else {
                 None
             };
-            let reasoning_parser =
+            if let Some(parser) = tool_parser.as_mut() {
+                parser.initialize_tokenizer(tokenizer.clone());
+            }
+            let mut reasoning_parser =
                 Self::resolve_optional_reasoning_parser(model_id, tokenizer, reasoning_parser)?;
+            if let Some(parser) = reasoning_parser.as_mut() {
+                parser.configure(
+                    tool_parsing_enabled,
+                    request
+                        .chat_options
+                        .template_kwargs
+                        .get("force_nonempty_content")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                );
+            }
             Box::new(CombinedParser::new(reasoning_parser, tool_parser)) as Box<dyn UnifiedParser>
         };
 
@@ -586,5 +600,152 @@ mod tests {
 
         expect_test::expect!["unified parsing requires the tool and reasoning selections to resolve to the same parser; resolved tool=hf, reasoning=none"]
             .assert_eq(&format!("{error}"));
+    }
+}
+
+#[cfg(test)]
+mod nemotron4_tests {
+    use super::*;
+    use crate::request::{ChatToolChoice, ResolvedToolContext};
+    use std::sync::Arc;
+    use vllm_parser::unified::UnifiedParserOutput;
+    use vllm_tokenizer::test_utils::TestTokenizer;
+    use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};
+
+    #[test]
+    fn nemotron4_frontend_selection_recovers_terminal_call_and_honors_tool_choice() {
+        for enabled in [false, true] {
+            let mut request = ChatRequest::for_test();
+            request.tool_context = ResolvedToolContext::new(
+                &[],
+                vec![ChatTool {
+                    name: "run".into(),
+                    description: None,
+                    parameters: serde_json::json!({"type":"object"}),
+                    strict: None,
+                    defer_loading: None,
+                }],
+                Some(if enabled {
+                    ChatToolChoice::Auto
+                } else {
+                    ChatToolChoice::None
+                }),
+                true,
+            )
+            .unwrap();
+            let tokenizer = Arc::new(
+                TestTokenizer::new()
+                    .with_special_token("<think>", 256)
+                    .with_special_token("</think>", 257)
+                    .with_special_token("<tool_call>", 258)
+                    .with_special_token("</tool_call>", 259),
+            );
+            let mut processor = DefaultChatOutputProcessor::new(
+                &mut request,
+                "nemotron4",
+                tokenizer,
+                &ParserSelection::Explicit("nemotron4_tool".into()),
+                &ParserSelection::Explicit("nemotron4".into()),
+                ToolStrictLevel::Auto,
+            )
+            .unwrap();
+            assert!(!request.decode_options.skip_special_tokens);
+            processor.initialize(&[256]).unwrap();
+            let mut output = UnifiedParserOutput::default();
+            for (token_id, text) in [
+                (42, "work"),
+                (258, "<tool_call>"),
+                (43, "<function=run></function>"),
+                (259, "</tool_call>"),
+            ] {
+                processor
+                    .parser
+                    .parse_into(
+                        DecodedText {
+                            text: text.into(),
+                            attributions: [TokenAttribution {
+                                token_id,
+                                anchor: TokenAnchor::Visible { byte_offset: 0 },
+                            }]
+                            .into_iter()
+                            .collect(),
+                        },
+                        &mut output,
+                    )
+                    .unwrap();
+            }
+            output.append(processor.parser.finish().unwrap());
+            // Snapshot the complete parsed events, including reasoning attribution.
+            if enabled {
+                expect_test::expect![[r#"
+                    UnifiedParserOutput {
+                        events: [
+                            Reasoning(
+                                DecodedText {
+                                    text: "work",
+                                    attributions: [
+                                        TokenAttribution {
+                                            token_id: 42,
+                                            anchor: Visible {
+                                                byte_offset: 0,
+                                            },
+                                        },
+                                    ],
+                                },
+                            ),
+                            ToolCall(
+                                ToolCallDelta {
+                                    tool_index: 0,
+                                    name: Some(
+                                        "run",
+                                    ),
+                                    arguments: "{}",
+                                },
+                            ),
+                        ],
+                    }
+                "#]]
+                .assert_debug_eq(&output);
+            } else {
+                expect_test::expect![[r#"
+                    UnifiedParserOutput {
+                        events: [
+                            Reasoning(
+                                DecodedText {
+                                    text: "work<tool_call><function=run></function></tool_call>",
+                                    attributions: [
+                                        TokenAttribution {
+                                            token_id: 42,
+                                            anchor: Visible {
+                                                byte_offset: 0,
+                                            },
+                                        },
+                                        TokenAttribution {
+                                            token_id: 258,
+                                            anchor: Visible {
+                                                byte_offset: 4,
+                                            },
+                                        },
+                                        TokenAttribution {
+                                            token_id: 43,
+                                            anchor: Visible {
+                                                byte_offset: 15,
+                                            },
+                                        },
+                                        TokenAttribution {
+                                            token_id: 259,
+                                            anchor: Visible {
+                                                byte_offset: 40,
+                                            },
+                                        },
+                                    ],
+                                },
+                            ),
+                        ],
+                    }
+                "#]]
+                .assert_debug_eq(&output);
+            }
+        }
     }
 }

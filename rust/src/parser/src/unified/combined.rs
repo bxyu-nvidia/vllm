@@ -33,15 +33,15 @@ impl CombinedParser {
         }
     }
 
-    fn parse_tool(&mut self, content: &str, output: &mut UnifiedParserOutput) -> Result<()> {
+    fn parse_tool(&mut self, content: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {
         let Some(tool) = self.tool.as_mut() else {
-            output.push_text(content);
+            output.push_text(content.text);
             return Ok(());
         };
 
         // Preserve any tool output that was already produced before the error.
         let mut tool_output = ToolParserOutput::default();
-        let result = tool.parse_into(content, &mut tool_output);
+        let result = tool.parse_decoded_into(content, &mut tool_output);
         output.append_tool_output(tool_output);
         result?;
 
@@ -123,7 +123,7 @@ impl UnifiedParser for CombinedParser {
 
     fn parse_into(&mut self, delta: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {
         let Some(reasoning) = self.reasoning.as_mut() else {
-            return self.parse_tool(&delta.text, output);
+            return self.parse_tool(delta, output);
         };
 
         let reasoning_delta = reasoning.push(delta)?;
@@ -131,10 +131,8 @@ impl UnifiedParser for CombinedParser {
             output.push_reasoning(reasoning);
         }
         if let Some(content) = reasoning_delta.content {
-            // Content attributions stop at this boundary: the tool parser trait
-            // consumes plain text.
             if !content.text.is_empty() {
-                self.parse_tool(&content.text, output)?;
+                self.parse_tool(content, output)?;
             }
         }
         Ok(())
@@ -150,7 +148,7 @@ impl UnifiedParser for CombinedParser {
             if let Some(content) = reasoning_delta.content
                 && !content.text.is_empty()
             {
-                self.parse_tool(&content.text, &mut output)?;
+                self.parse_tool(content, &mut output)?;
             }
         }
         output.append(self.flush_tool()?);

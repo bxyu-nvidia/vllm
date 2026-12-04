@@ -14,6 +14,7 @@ mod kimi_k2;
 mod mimo;
 mod minimax_m2;
 mod minimax_m3;
+mod nemotron4;
 mod parameters;
 mod qwen_coder;
 mod seed_oss;
@@ -35,12 +36,14 @@ pub use kimi_k2::KimiK2ToolParser;
 pub use mimo::MiMoToolParser;
 pub use minimax_m2::MinimaxM2ToolParser;
 pub use minimax_m3::MinimaxM3ToolParser;
+pub use nemotron4::Nemotron4ToolParser;
 pub(crate) use parameters::{ToolSchemas, convert_integer_text, convert_number_text};
 pub use qwen_coder::Qwen3CoderToolParser;
 pub use seed_oss::SeedOssToolParser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
+use vllm_tokenizer::{DecodedText, DynTokenizer};
 use xgrammar_structural_tag::ToolChoice;
 pub use xgrammar_structural_tag::builders::StructuralTagBuilder;
 use xgrammar_structural_tag::format::Format;
@@ -190,6 +193,18 @@ pub trait ToolParser: Send {
     fn create(tools: &[Tool]) -> Result<Box<dyn ToolParser>>
     where
         Self: Sized + 'static;
+
+    /// Resolve control-token identities for parsers that distinguish them from quoted text.
+    fn initialize_tokenizer(&mut self, _tokenizer: DynTokenizer) {}
+
+    /// Parse attributed text; text-only parsers retain their existing implementation.
+    fn parse_decoded_into(
+        &mut self,
+        delta: DecodedText,
+        output: &mut ToolParserOutput,
+    ) -> Result<()> {
+        self.parse_into(&delta.text, output)
+    }
 
     /// Return whether decoded output must preserve tokenizer special tokens.
     ///

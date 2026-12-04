@@ -35,6 +35,7 @@ pub struct HfChatBackend {
     model_type: String,
     tokenizer: DynTokenizer,
     chat_renderer: DynChatRenderer,
+    default_force_nonempty_content: Option<serde_json::Value>,
     multimodal_model_info: Option<MultimodalModelInfo>,
     /// `response_template` from `tokenizer_config.json` for the `hf` parser, or
     /// why it is unavailable.
@@ -70,6 +71,8 @@ impl HfChatBackend {
         let multimodal_render_info = resolve_multimodal_render_info(multimodal_model_info.as_ref());
         let response_template = load_response_template(&files)?;
 
+        let default_force_nonempty_content =
+            options.default_chat_template_kwargs.get("force_nonempty_content").cloned();
         let renderer = options.renderer.resolve(model_type);
         let chat_renderer: DynChatRenderer = match renderer {
             RendererSelection::Auto => unreachable!("renderer auto should be resolved above"),
@@ -112,6 +115,7 @@ impl HfChatBackend {
             model_type: model_type.to_string(),
             tokenizer,
             chat_renderer,
+            default_force_nonempty_content,
             multimodal_model_info,
             response_template,
         })
@@ -161,6 +165,15 @@ impl ChatBackend for HfChatBackend {
             return Ok(Box::new(HarmonyChatOutputProcessor::new(request)?));
         }
 
+        // Output parsing is constructed before rendering, but this recovery
+        // option must honor the same server defaults and request precedence.
+        if let Some(value) = &self.default_force_nonempty_content {
+            request
+                .chat_options
+                .template_kwargs
+                .entry("force_nonempty_content".into())
+                .or_insert_with(|| value.clone());
+        }
         Ok(Box::new(
             DefaultChatOutputProcessor::with_response_template(
                 request,

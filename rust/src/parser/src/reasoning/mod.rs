@@ -25,6 +25,7 @@ mod glm45;
 mod hy;
 mod kimi;
 mod minimax_m3;
+mod nemotron4;
 mod qwen3;
 mod seed_oss;
 mod step3p5;
@@ -45,6 +46,7 @@ pub use self::glm45::Glm45ReasoningParser;
 pub(crate) use self::hy::HyReasoningParser;
 pub use self::kimi::KimiReasoningParser;
 pub use self::minimax_m3::MiniMaxM3ReasoningParser;
+pub use self::nemotron4::Nemotron4ReasoningParser;
 pub use self::qwen3::Qwen3ReasoningParser;
 pub use self::seed_oss::SeedOssReasoningParser;
 pub use self::step3p5::Step3p5ReasoningParser;
@@ -125,6 +127,9 @@ pub trait ReasoningParser: Send {
     fn create(tokenizer: DynTokenizer) -> Result<Box<dyn ReasoningParser>>
     where
         Self: Sized + 'static;
+
+    /// Configure request-dependent output recovery before initialization.
+    fn configure(&mut self, _tools_enabled: bool, _force_nonempty_content: bool) {}
 
     /// Initialize parser state from prompt token IDs before output deltas
     /// arrive.
