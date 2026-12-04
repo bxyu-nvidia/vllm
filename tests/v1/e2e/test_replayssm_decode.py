@@ -90,7 +90,8 @@ def test_super35_local_nvfp4_mtp_replayssm(
         num_key_value_heads=1,
         head_dim=128,
         max_position_embeddings=2048,
-        mamba_num_heads=4,
+        # Match the 16-byte packed-row alignment used by production SSU inputs.
+        mamba_num_heads=8,
         mamba_head_dim=64,
         n_groups=1,
         ssm_state_size=128,
