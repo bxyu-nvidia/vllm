@@ -3,12 +3,13 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
 from tests.utils import create_new_process_for_each_test
+from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.worker import gpu_worker, startup_plan
@@ -280,6 +281,32 @@ def test_startup_plan_fingerprint_sensitivity(plan_env):
         assert base != fp(_plan_worker().vllm_config, 0, 1)
 
 
+def test_startup_plan_reprofiles_unversioned_accounting(plan_env):
+    """Ignore pre-fix plans even when model, hardware and vLLM version match."""
+    dumps = startup_plan.json.dumps
+
+    def legacy_factors(factors, **kwargs):
+        return dumps(
+            {
+                key: value
+                for key, value in factors.items()
+                if key != "memory_accounting"
+            },
+            **kwargs,
+        )
+
+    with patch.object(startup_plan.json, "dumps", legacy_factors):
+        maybe_save_startup_plan(_plan_worker(), 40 * GiB_bytes)
+
+    next_boot = _plan_worker()
+    maybe_apply_startup_plan(next_boot)
+    assert next_boot.cache_config.kv_cache_memory_bytes is None
+
+    maybe_save_startup_plan(next_boot, 50 * GiB_bytes)
+    maybe_apply_startup_plan(next_boot)
+    assert next_boot.cache_config.kv_cache_memory_bytes == 50 * GiB_bytes
+
+
 def test_startup_plan_apply_gate(plan_env):
     """Only a fingerprint-matching, memory-safe plan is ever applied."""
     maybe_save_startup_plan(_plan_worker(), 50 * GiB_bytes)
@@ -298,6 +325,80 @@ def test_startup_plan_apply_gate(plan_env):
     explicit = _plan_worker(kv_bytes=7 * GiB_bytes)
     maybe_apply_startup_plan(explicit)
     assert explicit.cache_config.kv_cache_memory_bytes == 7 * GiB_bytes
+
+
+@pytest.mark.parametrize(
+    ("estimate_enabled", "estimated_gib", "captured_gib"),
+    [(True, 2, 3), (True, 3, 2), (False, 2, 3), (True, 0, 0)],
+)
+def test_startup_plan_counts_captured_graph_memory_once(
+    plan_env, monkeypatch, estimate_enabled, estimated_gib, captured_gib
+):
+    """Profiling reserves the estimate; a reused plan reserves only actual graphs."""
+    monkeypatch.setenv(
+        "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", str(int(estimate_enabled))
+    )
+    compilation = SimpleNamespace(
+        mode=CompilationMode.NONE,
+        cudagraph_mode=CUDAGraphMode.FULL if estimated_gib else CUDAGraphMode.NONE,
+        compilation_time=0.0,
+        encoder_compilation_time=0.0,
+    )
+    worker = _plan_worker()
+    worker.vllm_config.compilation_config = worker.compilation_config = compilation
+    worker.init_snapshot.total_memory = 80 * GiB_bytes
+    worker.cache_config.gpu_memory_utilization = 0.8
+    worker.requested_memory = 64 * GiB_bytes
+    worker.model_config = SimpleNamespace(
+        enforce_eager=not estimated_gib, multimodal_config=None, seed=0
+    )
+    worker.parallel_config.data_parallel_index = 0
+    worker.use_v2_model_runner = False
+    worker.randomize_dummy_inputs = False
+    worker.model_runner = Mock(
+        model_memory_usage=20 * GiB_bytes,
+        lora_config=None,
+        profile_cudagraph_memory=Mock(return_value=estimated_gib * GiB_bytes),
+        capture_model=Mock(return_value=captured_gib * GiB_bytes),
+    )
+    worker._scoped_allocator_max_split = lambda **kwargs: nullcontext()
+    worker._get_cudagraph_capture_context = nullcontext
+    worker._maybe_activate_jit_monitor = lambda: None
+    profile = SimpleNamespace(
+        total_consumed=20 * GiB_bytes,
+        transient_peak_headroom=3 * GiB_bytes,
+        non_kv_cache_memory=23 * GiB_bytes,
+        after_profile=SimpleNamespace(free_memory=58 * GiB_bytes),
+    )
+    monkeypatch.setattr(
+        gpu_worker, "memory_profiling", lambda *args, **kwargs: nullcontext(profile)
+    )
+    monkeypatch.setattr(
+        gpu_worker, "current_platform", SimpleNamespace(is_cuda_alike=lambda: True)
+    )
+    monkeypatch.setattr(gpu_worker, "maybe_rocm_profiling_fallback", lambda _: None)
+    monkeypatch.setattr(gpu_worker, "set_current_vllm_config", lambda _: nullcontext())
+    monkeypatch.setattr(
+        gpu_worker, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False)
+    )
+    for name in (
+        "kernel_warmup",
+        "set_random_seed",
+        "freeze_gc_heap",
+        "maybe_attach_gc_debug_callback",
+        "enable_gpu_sync_check",
+    ):
+        monkeypatch.setattr(gpu_worker, name, lambda *args: None)
+
+    available = gpu_worker.Worker.determine_available_memory(worker)
+    assert available == (64 - 23 - estimated_gib * estimate_enabled) * GiB_bytes
+    gpu_worker.Worker.compile_or_warm_up_model(worker)
+
+    next_boot = _plan_worker()
+    maybe_apply_startup_plan(next_boot)
+    assert next_boot.cache_config.kv_cache_memory_bytes == (
+        (64 - 23 - captured_gib) * GiB_bytes - 150 * (1 << 20)
+    )
 
 
 # Memory accounting of the profiling run (Worker.determine_available_memory).

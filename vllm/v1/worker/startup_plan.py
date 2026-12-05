@@ -36,6 +36,9 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 PLAN_SCHEMA_VERSION = 1
+# Bump when profiling/budget accounting changes, even without a format or
+# package-version change. Version 1 separates graph and activation memory.
+MEMORY_ACCOUNTING_VERSION = 1
 
 
 def compute_plan_fingerprint(
@@ -60,6 +63,7 @@ def compute_plan_fingerprint(
     capability = current_platform.get_device_capability()
     factors = {
         "schema": PLAN_SCHEMA_VERSION,
+        "memory_accounting": MEMORY_ACCOUNTING_VERSION,
         "vllm": vllm_version,
         "vllm_config": vllm_config.compute_hash(),
         "device_name": current_platform.get_device_name(),
