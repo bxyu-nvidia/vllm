@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -86,6 +88,25 @@ class TrtLlmBf16ExpertsBase:
 
         self.moe_config = moe_config
         self.quant_config = quant_config
+        self.gemm1_clamp_limit: torch.Tensor | None = None
+        if moe_config.activation == MoEActivation.RELU2_CLAMP_NO_MUL:
+            if moe_config.in_dtype != torch.bfloat16 or moe_config.has_bias:
+                raise ValueError("NT4 BF16 experts require BF16 inputs without bias")
+            clamp = moe_config.activation_clamp_value
+            if clamp is not None and (not math.isfinite(clamp) or clamp <= 0):
+                raise ValueError("activation_clamp_value must be positive and finite")
+            # DWDP executes every expert, including remote weights. The clamp
+            # tensor follows that execution space, not the resident weight shard.
+            self.gemm1_clamp_limit = torch.full(
+                (self.local_num_experts,),
+                0.0 if clamp is None else clamp,
+                dtype=torch.float32,
+                device=moe_config.device,
+            )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.gemm1_clamp_limit is not None:
+            layer.register_buffer("gemm1_clamp_limit", self.gemm1_clamp_limit)
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -116,8 +137,12 @@ class TrtLlmBf16ExpertsBase:
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        """Supports SiLU (gated) and RELU^2 (non-gated) activations."""
-        return activation in [MoEActivation.SILU, MoEActivation.RELU2_NO_MUL]
+        """Support gated SiLU and the BF16 ReLU² variants."""
+        return activation in (
+            MoEActivation.SILU,
+            MoEActivation.RELU2_NO_MUL,
+            MoEActivation.RELU2_CLAMP_NO_MUL,
+        )
 
     @staticmethod
     def _supports_router_logits_dtype(
@@ -144,8 +169,7 @@ class TrtLlmBf16ExpertsModular(TrtLlmBf16ExpertsBase, mk.FusedMoEExpertsModular)
         moe_parallel_config: FusedMoEParallelConfig,
     ) -> bool:
         return (
-            moe_parallel_config.use_all2all_kernels
-            and not moe_parallel_config.use_ag_rs_all2all_kernels
+            not moe_parallel_config.use_batched_activation_format
             and not moe_parallel_config.use_deepep_ht_kernels
             and not moe_parallel_config.enable_eplb
         )
@@ -231,6 +255,7 @@ class TrtLlmBf16ExpertsModular(TrtLlmBf16ExpertsBase, mk.FusedMoEExpertsModular)
             weight_layout=WeightLayout.BlockMajorK,
             do_finalize=True,
             activation_type=activation_to_flashinfer_int(activation),
+            gemm1_clamp_limit=self.gemm1_clamp_limit,
         )
         # FlashInfer's BF16 routed wrapper does not expose an output= argument.
         output.copy_(result[0] if isinstance(result, list) else result)
@@ -238,6 +263,14 @@ class TrtLlmBf16ExpertsModular(TrtLlmBf16ExpertsBase, mk.FusedMoEExpertsModular)
 
 class TrtLlmBf16ExpertsMonolithic(TrtLlmBf16ExpertsBase, mk.FusedMoEExpertsMonolithic):
     """BF16 unquantized TRTLLM-Gen MoE kernels. Supports monolithic interface."""
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        # NT4's logit-space routing must run through vLLM's custom router.
+        return (
+            activation != MoEActivation.RELU2_CLAMP_NO_MUL
+            and TrtLlmBf16ExpertsBase._supports_activation(activation)
+        )
 
     @staticmethod
     def _supports_parallel_config(
