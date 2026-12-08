@@ -123,9 +123,17 @@ class EngineCapture:
                             "prefill_key": context.prefill_key,
                         }
                         if self.result_url is not None:
+                            # Match Gym's admission schema in the pending receipt.
+                            identity_field = (
+                                "capture_key"
+                                if "capture_key" in context.admission
+                                else "rollout_id"
+                            )
                             self._metadata[request.request_id].update(
-                                rollout_id=context.admission["rollout_id"],
-                                model_call_id=context.admission["model_call_id"],
+                                {
+                                    identity_field: context.admission[identity_field],
+                                    "model_call_id": context.admission["model_call_id"],
+                                }
                             )
                         ready()
                         scheduled = True
@@ -272,9 +280,12 @@ class EngineCapture:
                 task.add_done_callback(
                     lambda done: None if done.cancelled() else done.exception()
                 )
+                identity_field = (
+                    "capture_key" if "capture_key" in metadata else "rollout_id"
+                )
                 return {
                     "disposition": "pending",
-                    "rollout_id": metadata["rollout_id"],
+                    identity_field: metadata[identity_field],
                     "model_call_id": metadata["model_call_id"],
                     "resolve_url": f"{self.result_url}/{ticket}",
                 }

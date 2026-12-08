@@ -598,12 +598,16 @@ def test_engine_capture_batch_preserves_outputs_before_finish_and_finalize(fail_
 
 @pytest.mark.parametrize("fail_write", [False, True])
 @pytest.mark.parametrize("suspend", [False, True])
+@pytest.mark.parametrize("identity_field", ["capture_key", "rollout_id"])
 def test_pending_capture_returns_before_cpu_work_and_preserves_completion_barriers(
     fail_write,
     suspend,
+    identity_field,
 ):
     import asyncio
     import threading
+    from concurrent.futures import Future
+    from types import SimpleNamespace
 
     from vllm.v1.engine.capture_runtime import EngineCapture
 
@@ -611,6 +615,12 @@ def test_pending_capture_returns_before_cpu_work_and_preserves_completion_barrie
     release = None
 
     class Adapter:
+        async def prepare(self, request):
+            pass
+
+        def discard(self, request_id):
+            pass
+
         async def finalize(self, request_id, served_tokens, prefill_key):
             nonlocal release
             release = asyncio.Event()
@@ -632,16 +642,35 @@ def test_pending_capture_returns_before_cpu_work_and_preserves_completion_barrie
     runtime = EngineCapture()
     runtime.adapter = Adapter()
     runtime.result_url = "http://owner/nemo_rl/capture/result/3"
-    runtime._active.add("request")
-    runtime._metadata["request"] = {
-        "phase": "decode",
-        "rollout_id": "rollout",
-        "model_call_id": "call",
-    }
+    prepared: Future[bool] = Future()
+    request = SimpleNamespace(
+        request_id="request",
+        prompt_token_ids=[1, 2],
+        capture_context=SimpleNamespace(
+            phase="decode",
+            prefill_key="prefill",
+            admission={identity_field: "rollout", "model_call_id": "call"},
+        ),
+    )
     try:
+        runtime.prepare(
+            request,
+            lambda: prepared.set_result(True),
+            lambda: prepared.set_exception(
+                AssertionError("capture preparation failed")
+            ),
+        )
+        assert prepared.result(5)
         receipt = runtime.finalize("request", 2, "prefill").result(5)
         assert receipt["disposition"] == "pending"
-        assert receipt["rollout_id"] == "rollout"
+        assert receipt[identity_field] == "rollout"
+        assert receipt["model_call_id"] == "call"
+        assert set(receipt) == {
+            "disposition",
+            identity_field,
+            "model_call_id",
+            "resolve_url",
+        }
         assert entered.wait(5)
         assert release is not None
         ticket = receipt["resolve_url"].rsplit("/", 1)[1]
