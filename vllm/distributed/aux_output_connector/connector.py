@@ -61,8 +61,10 @@ class AuxOutputSchedulerConnector:
         scheduled_requests: dict[str, int] = {}
         block_hashes_by_request: dict[str, PackedBlockHashes] = {}
         for request_id in scheduler_output.num_scheduled_tokens:
-            num_sent = self._sent_hash_counts.setdefault(request_id, 0)
             request = requests[request_id]
+            if self._use_capture_handoff and not request.use_capture_handoff:
+                continue
+            num_sent = self._sent_hash_counts.setdefault(request_id, 0)
             if not self._use_capture_handoff:
                 packed = self._pack_new_hashes(request.block_hashes, num_sent)
                 if packed is not None:
@@ -112,6 +114,8 @@ class AuxOutputSchedulerConnector:
         output: dict[str, AuxRequestOutput] | None,
     ) -> np.ndarray | None:
         """Return the accepted R3 rows for one scheduled request."""
+        if self._use_capture_handoff and not request.use_capture_handoff:
+            return None
         request_id = request.request_id
         assert output is not None and request_id in output, (
             f"auxiliary output worker output is missing {request_id}"

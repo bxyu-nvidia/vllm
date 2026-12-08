@@ -17,8 +17,9 @@ class AuxOutputConfig:
     use_capture_handoff: bool = False
     """Use the engine capture adapter to join prefill and decode expert routes.
 
-    Required for NIXL pull P/D with routed experts. Every request must use the
-    configured capture adapter; ordinary serving cannot return complete routes.
+    Required for NIXL pull P/D with routed experts. Requests with capture metadata
+    use the configured adapter; ordinary requests are served without route output
+    or capture-specific cache restrictions, including in mixed batches.
     Routes are retained only until delivery to the adapter, which owns
     prior-turn lineage. No local or Mooncake route cache is allocated.
     Training reuses prior-turn routes from TQ. Local and Mooncake prefix

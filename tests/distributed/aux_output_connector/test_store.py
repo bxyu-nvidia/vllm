@@ -98,6 +98,7 @@ class _SchedulerRequest:
     num_computed_tokens: int = 0
     num_in_flight_tokens: int = 0
     finished: bool = False
+    use_capture_handoff: bool = False
     sampling_params: SimpleNamespace = field(
         default_factory=lambda: SimpleNamespace(routed_experts_prompt_start=0)
     )
@@ -2376,6 +2377,7 @@ def test_capture_handoff_reuses_only_the_recorded_parent(computed_start):
 
 
 @pytest.mark.parametrize("handoff", [False, True])
+@pytest.mark.parametrize("captured", [False, True])
 @pytest.mark.parametrize(
     "phase,previous,remote,expected",
     [
@@ -2386,7 +2388,7 @@ def test_capture_handoff_reuses_only_the_recorded_parent(computed_start):
     ],
 )
 def test_capture_preprocessing_limits_cache_reuse_to_recorded_routes(
-    handoff, phase, previous, remote, expected
+    handoff, captured, phase, previous, remote, expected
 ):
     from vllm import SamplingParams
     from vllm.v1.engine import EngineCoreRequest
@@ -2431,8 +2433,11 @@ def test_capture_preprocessing_limits_cache_reuse_to_recorded_routes(
             },
         ),
     )
+    if not captured:
+        del request.sampling_params.extra_args["nemo_rl_capture"]
     prepared, _ = core.preprocess_add_request(request)
-    assert prepared.max_cache_hit_length == (expected if handoff else None)
+    assert prepared.max_cache_hit_length == (expected if handoff and captured else None)
+    assert prepared.use_capture_handoff == (handoff and captured)
 
 
 @pytest.mark.parametrize("finish", ["cancel", "reset", "close"])
@@ -2462,7 +2467,7 @@ def test_capture_handoff_discards_unemitted_prefill_on_teardown(finish):
 
 def test_capture_handoff_metadata_has_no_reusable_block_hashes():
     connector = AuxOutputSchedulerConnector(use_capture_handoff=True)
-    request = _SchedulerRequest("r", [b"a" * 32], 5)
+    request = _SchedulerRequest("r", [b"a" * 32], 5, use_capture_handoff=True)
     scheduled = SimpleNamespace(num_scheduled_tokens={"r": 1})
     metadata = connector.build_connector_meta(scheduled, {"r": request})
     assert metadata.requests == {"r": 4}
@@ -2475,3 +2480,110 @@ def test_capture_handoff_metadata_has_no_reusable_block_hashes():
     metadata = connector.build_connector_meta(scheduled, {})
     assert metadata.finished_requests == ("r",)
     assert not metadata.block_hashes
+
+
+@pytest.mark.parametrize("emit_start", [2, 48], ids=["prefill", "decode"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_capture_handoff_mixed_batch_preserves_route_offsets(emit_start, reverse):
+    """An uncaptured cache hit between captured requests must not shift MTP rows."""
+    connector = AuxOutputSchedulerConnector(use_capture_handoff=True)
+    worker = _make_worker(3, capture_handoff=True)
+    requests = {
+        name: _SchedulerRequest(
+            name,
+            [],
+            emit_start + 3,
+            num_output_tokens=0,
+            use_capture_handoff=name != "plain",
+            sampling_params=SimpleNamespace(routed_experts_prompt_start=emit_start),
+        )
+        for name in ("first", "plain", "last")
+    }
+    names = list(requests)
+    if reverse:
+        names.reverse()
+    scheduled = SimpleNamespace(num_scheduled_tokens=dict(zip(names, [3, 6, 2])))
+    metadata = connector.build_connector_meta(scheduled, requests)
+    assert metadata.requests == {name: emit_start for name in names if name != "plain"}
+    rows = np.arange(16 * 6, dtype=np.uint8).reshape(16, *_SHAPE)
+    try:
+        output = _process_output(
+            worker,
+            metadata,
+            rows,
+            names,
+            np.array([1, 5, 0]),
+            np.array([2, 1, 2]),
+            token_starts=[emit_start, 1000, emit_start],
+            num_tokens=[3, 6, 2],
+            query_start_loc=np.array([0, 3, 9, 11, 16]),
+        )
+        assert set(output) == {names[0], names[2]}
+        assert "plain" not in worker._requests
+        for name, expected in ((names[0], rows[:2]), (names[2], rows[9:11])):
+            requests[name].num_tokens = emit_start + 3
+            requests[name].num_output_tokens = 2
+            np.testing.assert_array_equal(
+                connector.take_output(requests[name], output), expected
+            )
+        assert connector.take_output(requests["plain"], None) is None
+        # Missing output for a captured request is still an error.
+        with pytest.raises(AssertionError, match="worker output is missing"):
+            connector.take_output(requests[names[0]], {})
+        for request in requests.values():
+            connector.request_finished(request)
+        metadata = connector.build_connector_meta(
+            SimpleNamespace(num_scheduled_tokens={}), {}
+        )
+        assert set(metadata.finished_requests) == {names[0], names[2]}
+        worker.begin_step(metadata)
+        assert not worker._requests
+    finally:
+        worker.close()
+
+
+def test_capture_handoff_skips_uncaptured_only_snapshot():
+    connector = AuxOutputSchedulerConnector(use_capture_handoff=True)
+    request = _SchedulerRequest("plain", [], 1001)
+    metadata = connector.build_connector_meta(
+        SimpleNamespace(num_scheduled_tokens={"plain": 1}), {"plain": request}
+    )
+    assert not metadata.requests
+    worker = _make_worker(1, capture_handoff=True)
+    worker._capturer = Mock()
+    try:
+        worker.begin_step(metadata)
+        assert (
+            worker.prepare_output(
+                _input_batch(["plain"], np.array([1000]), np.array([0, 1]))
+            )
+            is None
+        )
+        worker._capturer.snapshot_routing_data.assert_not_called()
+        assert connector.take_output(request, None) is None
+        assert not worker._requests
+    finally:
+        worker.close()
+
+
+def test_capture_handoff_mixed_batch_cancel_waits_for_pending_output():
+    worker = _make_worker(2, capture_handoff=True)
+    rows = np.arange(5 * 6, dtype=np.uint8).reshape(5, *_SHAPE)
+    worker._capturer = Mock()
+    worker._capturer.snapshot_routing_data.return_value = torch.from_numpy(rows)
+    try:
+        worker.begin_step(AuxOutputConnectorMetadata(0, {"captured": 4}, {}, ()))
+        pending = worker.prepare_output(
+            _input_batch(
+                ["plain", "captured"], np.array([1000, 4]), np.array([0, 2, 5])
+            )
+        )
+        assert pending is not None
+        pending.enqueue_cpu_copy(np.array([1, 0]), np.array([0, 0]))
+        worker.begin_step(AuxOutputConnectorMetadata(0, {}, {}, ("captured",)))
+        assert worker._requests["captured"].pending_outputs == 1
+        assert pending.process_output() == {}
+        assert not worker._requests
+        assert not worker._pending_outputs
+    finally:
+        worker.close()

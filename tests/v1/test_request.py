@@ -794,7 +794,43 @@ def test_engine_rejects_handoff_without_configured_adapter_before_scheduling():
     with pytest.raises(ValueError, match="managed routed-experts"):
         engine.preprocess_add_request(
             SimpleNamespace(
-                capture_context=None, sampling_params=None, prompt_token_ids=[1]
+                sampling_params=SamplingParams(extra_args={"nemo_rl_capture": None}),
+                prompt_token_ids=[1],
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        None,
+        {},
+        "invalid",
+        dict(
+            version=1,
+            admission={"prev_len": 0},
+            weight_version=0,
+            phase="prefill",
+            top_logprobs=0,
+            routed_experts=False,
+        ),
+    ],
+)
+def test_capture_handoff_does_not_treat_malformed_context_as_plain_request(context):
+    from types import SimpleNamespace
+
+    from vllm.v1.engine.core import EngineCore
+
+    engine = object.__new__(EngineCore)
+    engine.vllm_config = SimpleNamespace(
+        aux_output_config=SimpleNamespace(use_capture_handoff=True)
+    )
+    engine.capture_runtime = object()
+    with pytest.raises((ValueError, msgspec.ValidationError)):
+        engine.preprocess_add_request(
+            SimpleNamespace(
+                sampling_params=SamplingParams(extra_args={"nemo_rl_capture": context}),
+                prompt_token_ids=[1],
             )
         )
 

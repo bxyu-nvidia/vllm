@@ -185,6 +185,8 @@ class Request:
         # Capture handoff has routes only for a known prefix in TQ. Cache
         # lookups must not skip inference for the uncaptured suffix.
         self.max_cache_hit_length: int | None = None
+        # Set only after EngineCore validates this request's capture handoff.
+        self.use_capture_handoff: bool = False
         self.cache_salt: str | None = cache_salt
 
         # Multi-modal related
