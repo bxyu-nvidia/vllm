@@ -2961,10 +2961,15 @@ class TestPeerReplacement:
         )
         return metadata
 
-    def _fail_old_peer(self):
+    def _fail_old_peer(self, disconnect=False):
         self.worker.start_load_kv(self._request("old"))
-        self.nixl.invalid_remote_agents.add("old")
-        self.transport.check_xfer_state.return_value = "ERR"
+        if disconnect:
+            self.transport.check_xfer_state.side_effect = RuntimeError(
+                "NIXL_ERR_REMOTE_DISCONNECT"
+            )
+        else:
+            self.nixl.invalid_remote_agents.add("old")
+            self.transport.check_xfer_state.return_value = "ERR"
 
     def test_cleans_old_peer_after_confirmed_handshake(self):
         self._connect("healthy", host="other-host")
@@ -3145,6 +3150,82 @@ class TestPeerReplacement:
         assert result.finished_recving == {"next"} and not result.failed_recving
         self.transport.release_dlist_handle.assert_called_once_with(old_handle)
 
+    @pytest.mark.parametrize(
+        "stage", ["make_prepped_xfer", "transfer", "check_xfer_state"]
+    )
+    @pytest.mark.parametrize("typed", [False, True], ids=["status", "native-exception"])
+    def test_disconnect_rehandshakes_even_when_metadata_is_present(self, stage, typed):
+        # NIXL can keep descriptors registered after a UCX endpoint disconnects.
+        # The next read must use a new handshake, not the same poisoned endpoint.
+        old_handle = self.worker.dst_xfer_side_handles["old"][0]
+        assert self.nixl.check_remote_metadata("old")
+        error = (
+            type("nixlRemoteDisconnectError", (RuntimeError,), {})("peer disconnected")
+            if typed
+            else RuntimeError("NIXL_ERR_REMOTE_DISCONNECT")
+        )
+        fault = getattr(self.transport, stage)
+        fault.side_effect = error
+        self.worker.start_load_kv(self._request("old"))
+        result = self.worker.get_transfer_results()
+        assert result.finished_recving == result.failed_recving == {"old-req"}
+        assert self.worker.get_block_ids_with_load_errors() == {1}
+        self.transport.release_dlist_handle.assert_called_once_with(old_handle)
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        self.transport.check_remote_metadata.assert_not_called()
+
+        fault.side_effect = None
+        self.transport.make_prepped_xfer.reset_mock()
+        self.worker.start_load_kv(self._request("old", req_id="recovered"))
+        self.transport.make_prepped_xfer.assert_not_called()
+        self._connect("old")
+        fresh_handle = self.worker.dst_xfer_side_handles["old"][0]
+        assert fresh_handle != old_handle
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        assert self.transport.make_prepped_xfer.call_args.args[3] == fresh_handle
+        result = self.worker.get_transfer_results()
+        assert result.finished_recving == {"recovered"}
+        assert not result.failed_recving
+        assert self.worker.get_block_ids_with_load_errors() == set()
+
+    def test_disconnect_blocks_new_reads_while_other_handshake_and_reads_drain(self):
+        self._connect("healthy", host="other-host")
+        self.worker._recving_metadata.update(self._request("old").reqs_to_recv)
+        self.worker._recving_metadata.update(self._request("healthy").reqs_to_recv)
+        self.worker._recving_transfers.update(
+            {"old-req": [10, 11], "healthy-req": [12]}
+        )
+        self.worker._ensure_handshake("pending", "pending-host", 1234, 1)
+
+        def check(handle):
+            if handle == 10:
+                raise RuntimeError("NIXL_ERR_REMOTE_DISCONNECT")
+            return "PROC"
+
+        self.transport.check_xfer_state.side_effect = check
+        result = self.worker.get_transfer_results()
+        assert not result.finished_recving and not result.failed_recving
+        self.transport.release_dlist_handle.assert_not_called()
+        self.worker.start_load_kv(self._request("old", req_id="blocked"))
+        self.transport.make_prepped_xfer.assert_not_called()
+
+        self._connect("pending", host="pending-host")
+        self.transport.check_xfer_state.side_effect = (
+            lambda h: "DONE" if h == 11 else "PROC"
+        )
+        old_handle = self.worker.dst_xfer_side_handles["old"][0]
+        result = self.worker.get_transfer_results()
+        assert (
+            result.finished_recving == result.failed_recving == {"old-req", "blocked"}
+        )
+        assert set(self.worker._remote_agents) == {"healthy", "pending"}
+        assert self.worker._recving_transfers == {"healthy-req": [12]}
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        calls = self.transport.mock_calls
+        assert calls.index(call.release_xfer_handle(11)) < calls.index(
+            call.release_dlist_handle(old_handle)
+        )
+
     def test_recovery_drains_reads_and_rejects_new_ones_without_harming_other_peers(
         self,
     ):
@@ -3181,15 +3262,16 @@ class TestPeerReplacement:
             call.release_dlist_handle(old_handle)
         )
 
-    def test_repeated_invalidation_backs_off_before_rehandshake(self):
+    @pytest.mark.parametrize("disconnect", [False, True])
+    def test_repeated_invalidation_backs_off_before_rehandshake(self, disconnect):
         # A peer that is invalidated again soon after recovery (eg a persistent
         # RDMA fault) must not re-handshake on every request.
-        self._fail_old_peer()
+        self._fail_old_peer(disconnect)
         self.worker.get_transfer_results()
         self.transport.remove_remote_agent.assert_called_once_with("old")
 
         self._connect("old")
-        self._fail_old_peer()
+        self._fail_old_peer(disconnect)
         assert self.worker.get_transfer_results().failed_recving == {"old-req"}
         assert "old" in self.worker._remote_agents
 
@@ -3207,8 +3289,9 @@ class TestPeerReplacement:
         assert self.transport.remove_remote_agent.call_count == 2
         assert "old" not in self.worker._remote_agents
 
-    def test_recovery_waits_until_failed_handle_can_be_released(self):
-        self._fail_old_peer()
+    @pytest.mark.parametrize("disconnect", [False, True])
+    def test_recovery_waits_until_failed_handle_can_be_released(self, disconnect):
+        self._fail_old_peer(disconnect)
         with patch.object(
             self.transport, "release_xfer_handle", side_effect=RuntimeError("in use")
         ):

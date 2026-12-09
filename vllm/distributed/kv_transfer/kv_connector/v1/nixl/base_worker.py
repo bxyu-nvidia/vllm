@@ -99,8 +99,8 @@ logger = init_logger(__name__)
 
 _SHARED_REGION_GROUP_ID = -1
 
-# Re-handshake delay bounds for a pull peer whose local metadata keeps getting
-# invalidated, eg due to a persistent RDMA fault.
+# Re-handshake delay bounds for a pull peer whose metadata or connection keeps
+# getting invalidated, eg due to a persistent RDMA fault.
 _INVALID_PEER_MIN_BACKOFF_S = 1.0
 _INVALID_PEER_MAX_BACKOFF_S = 60.0
 
@@ -649,7 +649,8 @@ class NixlBaseConnectorWorker:
         self._remote_agents: dict[EngineId, dict[tuple[int, int], str]] = defaultdict(
             dict
         )
-        # Failed reads need a local metadata probe; invalid peers wait for drain.
+        # Generic failures need a metadata probe. Explicit disconnects invalidate
+        # the peer immediately; teardown still waits for outstanding reads.
         self._failed_remote_engines: set[EngineId] = set()
         self._invalid_remote_engines: set[EngineId] = set()
         # Invalid engine -> (backoff, earliest release time). Kept across release
@@ -3136,7 +3137,9 @@ class NixlBaseConnectorWorker:
                         req_id=req_id,
                         error=e,
                     )
-                    if not self._handle_failed_transfer(req_id, handle, failed_req_ids):
+                    if not self._handle_failed_transfer(
+                        req_id, handle, failed_req_ids, error=e
+                    ):
                         in_progress.append(handle)
 
             if not in_progress:
@@ -3167,6 +3170,8 @@ class NixlBaseConnectorWorker:
         handle: int | None,
         failed_req_ids: set[str] | None = None,
         record_failed_transfer: bool = True,
+        *,
+        error: Exception | None = None,
     ) -> bool:
         """Record a failure and release its handle, returning False to retain it.
 
@@ -3179,6 +3184,9 @@ class NixlBaseConnectorWorker:
                 transport-failure metric. Callers that already recorded a more
                 specific metric (eg KV expiry, reported separately from
                 transport failures) pass False.
+            error: Transport exception, when available. An explicit remote
+                disconnect invalidates the cached peer even if its metadata
+                remains registered locally.
 
         """
         if record_failed_transfer:
@@ -3188,7 +3196,20 @@ class NixlBaseConnectorWorker:
                 and (meta := self._recving_metadata.get(req_id)) is not None
                 and meta.remote is not None
             ):
-                self._failed_remote_engines.add(meta.remote.engine_id)
+                engine_id = meta.remote.engine_id
+                self._failed_remote_engines.add(engine_id)
+                # NIXL bindings use platform-specific package names. Recognize
+                # their exception name and the status exposed by older wrappers.
+                disconnected = error is not None and (
+                    type(error).__name__ == "nixlRemoteDisconnectError"
+                    or "NIXL_ERR_REMOTE_DISCONNECT" in str(error)
+                )
+                if disconnected and engine_id not in self._invalid_remote_engines:
+                    self._mark_remote_engine_invalid(
+                        engine_id,
+                        time.perf_counter(),
+                        reason="remote disconnect",
+                    )
         if failed_req_ids is not None:
             failed_req_ids.add(req_id)
         return handle is None or self._try_release_xfer_handle(req_id, handle)
@@ -3635,7 +3656,7 @@ class NixlBaseConnectorWorker:
         )
 
     def _cleanup_remote_engines(self) -> None:
-        """Release replaced or locally invalid pull peers after their reads drain."""
+        """Release replaced or invalidated pull peers after their reads drain."""
         # TODO: Also handle push mode, which handshakes in both directions.
         if self._TRANSFER_MODE != "pull":
             return
@@ -3679,12 +3700,18 @@ class NixlBaseConnectorWorker:
         for engine_id in (replaced - busy) | invalid:
             self._cleanup_remote_engine(engine_id, log_eviction=False)
             logger.info(
-                "Released NIXL state for replaced or locally invalid remote engine %s.",
+                "Released NIXL state for replaced or invalidated remote engine %s.",
                 engine_id,
             )
 
-    def _mark_remote_engine_invalid(self, engine_id: EngineId, now: float) -> None:
-        """Schedule release of an engine whose local NIXL metadata is gone.
+    def _mark_remote_engine_invalid(
+        self,
+        engine_id: EngineId,
+        now: float,
+        *,
+        reason: str = "missing local metadata",
+    ) -> None:
+        """Schedule release of an engine with invalid NIXL metadata or connection.
 
         The first invalidation is released as soon as reads drain. Repeats
         before the peer has stayed healthy for the max backoff double the
@@ -3704,9 +3731,10 @@ class NixlBaseConnectorWorker:
         self._invalid_engine_backoff[engine_id] = (backoff, now + backoff)
         self._invalid_remote_engines.add(engine_id)
         logger.warning(
-            "Local NIXL metadata for remote engine %s was invalidated; "
+            "NIXL state for remote engine %s was invalidated (%s); "
             "re-handshaking after reads drain%s.",
             engine_id,
+            reason,
             f" and a {backoff:.0f}s backoff" if backoff else "",
         )
 
