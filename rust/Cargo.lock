@@ -5756,6 +5756,8 @@ dependencies = [
  "ndarray",
  "oss-harmony",
  "paste",
+ "regex-automata",
+ "regex-syntax",
  "reqwest 0.13.4",
  "rmp-serde",
  "serde",

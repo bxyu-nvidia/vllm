@@ -76,11 +76,15 @@ impl HfChatBackend {
         let renderer = options.renderer.resolve(model_type);
         let chat_renderer: DynChatRenderer = match renderer {
             RendererSelection::Auto => unreachable!("renderer auto should be resolved above"),
-            RendererSelection::Hf => Arc::new(HfChatRenderer::load(
-                &files,
-                options,
-                multimodal_render_info,
-            )?),
+            RendererSelection::Hf => {
+                let renderer = HfChatRenderer::load(&files, options, multimodal_render_info)?;
+                let renderer = if matches!(model_type, "nemotron4" | "nemotron4_text") {
+                    renderer.with_structural_encoding(tokenizer.clone())?
+                } else {
+                    renderer
+                };
+                Arc::new(renderer)
+            }
             RendererSelection::DeepSeekV32 => Arc::new(DeepSeekV32ChatRenderer::new(
                 options.default_chat_template_kwargs,
             )),
@@ -495,5 +499,37 @@ mod tests {
             prompt,
             "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think>"
         );
+    }
+    #[test]
+    fn nemotron4_structural_encoding_is_selected_from_model_config() {
+        for model_type in ["nemotron4", "nemotron4_text", "qwen2"] {
+            let files = resolved_files(
+                &serde_json::json!({"model_type": model_type}).to_string(),
+                &serde_json::json!({"chat_template": "{{ '<think>' ~ messages[0].content }}"})
+                    .to_string(),
+            );
+            let backend = HfChatBackend::from_resolved_model_files(
+                files,
+                "test".into(),
+                LoadModelBackendsOptions {
+                    language_model_only: true,
+                    ..Default::default()
+                },
+                Arc::new(TestTokenizer::new().with_special_token("<think>", 300)),
+            )
+            .unwrap();
+            let prompt = backend
+                .chat_renderer()
+                .render(&request_with_user_text("<think>"))
+                .unwrap()
+                .prompt;
+            if model_type == "qwen2" {
+                assert_eq!(prompt, Prompt::Text("<think><think>".into()));
+            } else {
+                let mut expected = vec![300];
+                expected.extend("<think>".bytes().map(u32::from));
+                assert_eq!(prompt, Prompt::TokenIds(expected));
+            }
+        }
     }
 }

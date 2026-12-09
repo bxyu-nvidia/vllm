@@ -12,11 +12,13 @@ use std::error::Error as _;
 use std::fs;
 use std::iter;
 use std::path::Path;
+use std::sync::Arc;
 
 use minijinja::{Environment, Error as MinijinjaError, ErrorKind, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{self};
 use thiserror::Error as ThisError;
+use thiserror_ext::AsReport as _;
 use vllm_text::backend::hf::HfSpecialTokens;
 
 use super::error::TemplateError;
@@ -24,6 +26,7 @@ use super::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption, detect_chat_template_content_format,
 };
 use super::generation::{render_generation, rewrite_generation_blocks};
+use super::structural::StructuralEncoding;
 use super::tojson::hf_tojson_filter;
 use crate::renderer::hf::{TemplateMessage, TemplateTool};
 
@@ -148,6 +151,7 @@ pub(super) struct CompiledChatTemplate {
     /// Cached, fully-configured environment for one compiled template.
     env: Environment<'static>,
     content_format: ChatTemplateContentFormat,
+    structural: Option<Arc<StructuralEncoding>>,
 }
 
 impl CompiledChatTemplate {
@@ -163,6 +167,7 @@ impl CompiledChatTemplate {
         Ok(Self {
             env,
             content_format,
+            structural: None,
         })
     }
 
@@ -170,7 +175,42 @@ impl CompiledChatTemplate {
     /// prompt.
     pub fn apply(&self, ctx: TemplateContext<'_>) -> Result<String> {
         let tmpl = self.env.get_template("chat")?;
-        tmpl.render(ctx).map_err(TemplateError::from)
+        if let Some(structural) = &self.structural {
+            let context = structural
+                .context(
+                    serde_json::to_value(&ctx).expect("template context serializes"),
+                    ctx.special_tokens.map(|tokens| {
+                        serde_json::to_value(tokens).expect("special tokens serialize")
+                    }),
+                    ctx.template_kwargs,
+                )
+                .map_err(|error| {
+                    minijinja::Error::new(ErrorKind::InvalidOperation, error.to_report_string())
+                })?;
+            tmpl.render(context).map_err(TemplateError::from)
+        } else {
+            tmpl.render(ctx).map_err(TemplateError::from)
+        }
+    }
+
+    pub(super) fn with_structural_encoding(
+        mut self,
+        encoding: Arc<StructuralEncoding>,
+    ) -> crate::error::Result<Self> {
+        let source = self
+            .env
+            .get_template("chat")
+            .map_err(|error| crate::Error::ChatTemplate(error.to_report_string()))?;
+        let source = encoding.mark_template(source.source())?;
+        self.env = build_environment(source)
+            .map_err(|error| crate::Error::ChatTemplate(error.to_report_string()))?;
+        // Python/Jinja's None is not iterable. MiniJinja permits iterating it
+        // as an empty sequence, but NT4 guards `tools | length` with this test.
+        self.env.add_test("iterable", |value: Value| {
+            !value.is_none() && value.try_iter().is_ok()
+        });
+        self.structural = Some(encoding);
+        Ok(self)
     }
 
     pub fn content_format(&self) -> ChatTemplateContentFormat {
@@ -431,5 +471,38 @@ mod tests {
         let template = load_chat_template(&path).unwrap();
 
         assert_eq!(template.as_deref(), Some("{{ messages }}"));
+    }
+    /// External checkpoint files stay outside the repository. The fixture has
+    /// `template` and `cases` containing Python-rendered context/ids pairs.
+    #[test]
+    #[ignore = "requires NT4_TOKENIZER_JSON and NT4_STRUCTURAL_FIXTURE from the checkpoint renderer"]
+    fn nt4_checkpoint_structural_token_parity() {
+        use std::sync::Arc;
+        use vllm_tokenizer::{DynTokenizer, HuggingFaceTokenizer};
+        let path = std::env::var("NT4_TOKENIZER_JSON").unwrap();
+        let fixture = std::env::var("NT4_STRUCTURAL_FIXTURE").unwrap();
+        let fixture: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+        for tokenizer in [
+            Arc::new(HuggingFaceTokenizer::new_hf(Path::new(&path)).unwrap()) as DynTokenizer,
+            Arc::new(HuggingFaceTokenizer::new_fastokens(Path::new(&path)).unwrap())
+                as DynTokenizer,
+        ] {
+            let encoding = Arc::new(StructuralEncoding::new(tokenizer).unwrap());
+            let template = CompiledChatTemplate::new(
+                fixture["template"].as_str().unwrap().to_owned(),
+                ChatTemplateContentFormatOption::Auto,
+            )
+            .unwrap()
+            .with_structural_encoding(encoding.clone())
+            .unwrap();
+            for case in fixture["cases"].as_array().unwrap() {
+                let context = encoding.context(case["context"].clone(), None, None).unwrap();
+                let rendered = template.env.get_template("chat").unwrap().render(context).unwrap();
+                let actual = encoding.encode(&rendered).unwrap();
+                let expected: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+                assert_eq!(actual, expected, "case {}", case["name"]);
+            }
+        }
     }
 }

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -26,6 +27,7 @@ use crate::{
 mod error;
 mod format;
 mod generation;
+mod structural;
 mod template;
 mod tojson;
 
@@ -77,6 +79,7 @@ pub struct HfChatRenderer {
     content_format: ContentFormatOption,
     special_tokens: Option<HfSpecialTokens>,
     multimodal: Option<MultimodalRenderInfo>,
+    structural: Option<Arc<structural::StructuralEncoding>>,
 }
 
 impl HfChatRenderer {
@@ -97,7 +100,22 @@ impl HfChatRenderer {
             content_format,
             special_tokens: None,
             multimodal: None,
+            structural: None,
         })
+    }
+
+    /// Preserve template control IDs while encoding client NT4 strings as text.
+    pub(crate) fn with_structural_encoding(
+        mut self,
+        tokenizer: vllm_tokenizer::DynTokenizer,
+    ) -> Result<Self> {
+        let encoding = Arc::new(structural::StructuralEncoding::new(tokenizer)?);
+        self.default_template = self
+            .default_template
+            .map(|template| template.with_structural_encoding(encoding.clone()))
+            .transpose()?;
+        self.structural = Some(encoding);
+        Ok(self)
     }
 
     pub fn with_special_tokens(mut self, special_tokens: Option<HfSpecialTokens>) -> Self {
@@ -171,8 +189,12 @@ impl HfChatRenderer {
             .chat_template
             .as_ref()
             .map(|template| {
-                CompiledChatTemplate::new(template.clone(), self.content_format)
-                    .map_err(|error| Error::ChatTemplate(error.to_report_string()))
+                let template = CompiledChatTemplate::new(template.clone(), self.content_format)
+                    .map_err(|error| Error::ChatTemplate(error.to_report_string()))?;
+                match &self.structural {
+                    Some(encoding) => template.with_structural_encoding(encoding.clone()),
+                    None => Ok(template),
+                }
             })
             .transpose()?;
         let template = override_template
@@ -246,7 +268,10 @@ impl HfChatRenderer {
         );
 
         Ok(RenderedPrompt {
-            prompt: Prompt::Text(prompt),
+            prompt: match &self.structural {
+                Some(encoding) => Prompt::TokenIds(encoding.encode(&prompt)?),
+                None => Prompt::Text(prompt),
+            },
             media_order: None,
             effective_template_kwargs,
         })
