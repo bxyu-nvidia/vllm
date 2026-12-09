@@ -204,12 +204,13 @@ def _convolution(
     out,
 ):
     """CPU double for the convolution's speculative scratch-buffer ABI."""
-    assert bias is None and activation == "silu" and max_query_len == WIDTH
+    assert bias is None and activation == "silu"
+    assert state.shape[-1] == 3 + max_query_len - 1
     for row, slot in enumerate(conv_state_indices.tolist()):
         if slot == 0:
             continue
         begin, end = query_start_loc[row : row + 2].tolist()
-        offset = int(num_accepted_tokens[row]) - 1
+        offset = 0 if num_accepted_tokens is None else int(num_accepted_tokens[row]) - 1
         history = state[slot, :, offset : offset + 3].T.clone()
         sequence = torch.cat((history, x[begin:end]))
         for token in range(end - begin):
@@ -220,14 +221,15 @@ def _convolution(
     return out
 
 
-def _mixer():
+def _mixer(width=WIDTH):
     state = torch.randn(5, HEADS, VD, KD) * 0.1
-    conv = torch.randn(5, CHANNELS, 3 + WIDTH - 1)
+    # Keep initial histories and weights identical across verification widths.
+    conv = torch.randn(5, CHANNELS, 3 + WIDTH - 1)[..., : 3 + width - 1].contiguous()
     rings = (
-        torch.full((5, HEADS, WINDOW + WIDTH, HH, KD), float("nan")),
-        torch.full((5, HEADS, WINDOW + WIDTH, HH, VD), float("nan")),
-        torch.full((5, HEADS, WINDOW + WIDTH), float("nan")),
-        torch.full((5, HEADS, WINDOW + WIDTH, HH), float("nan")),
+        torch.full((5, HEADS, WINDOW + width, HH, KD), float("nan")),
+        torch.full((5, HEADS, WINDOW + width, HH, VD), float("nan")),
+        torch.full((5, HEADS, WINDOW + width), float("nan")),
+        torch.full((5, HEADS, WINDOW + width, HH), float("nan")),
     )
     mixer = SimpleNamespace(
         num_heads=HEADS,
@@ -237,7 +239,7 @@ def _mixer():
         key_head_dim=KD,
         value_dim=HEADS * VD,
         key_dim=HEADS * KD,
-        num_spec=WIDTH - 1,
+        num_spec=width - 1,
         activation="silu",
         replayssm_kind="gdp",
         conv1d=SimpleNamespace(weight=torch.randn(CHANNELS, 1, 4) * 0.2),
@@ -258,9 +260,13 @@ def _mixer():
 
 def _builders(mixer):
     config = SimpleNamespace(
-        num_speculative_tokens=WIDTH - 1,
-        speculative_config=SimpleNamespace(
-            num_speculative_tokens=WIDTH - 1, parallel_drafting=False
+        num_speculative_tokens=mixer.num_spec,
+        speculative_config=(
+            SimpleNamespace(
+                num_speculative_tokens=mixer.num_spec, parallel_drafting=False
+            )
+            if mixer.num_spec
+            else None
         ),
         use_flashinfer_replayssm=True,
         cache_config=SimpleNamespace(
@@ -335,12 +341,27 @@ def _sparse_attention(query, keys, values):
     return selected, weights @ values[selected, 1]
 
 
-@pytest.mark.parametrize("first_accept", range(1, WIDTH + 1))
+@pytest.mark.parametrize("accepted_drafts", range(WIDTH))
+def test_mtp7_decode_state_matches_serial_accepted_tokens(
+    eager_replay, accepted_drafts
+):
+    """Accept 0..7 drafts; rejected suffixes cannot affect subsequent decoding."""
+    schedule = [accepted_drafts, 7, 0, 6, 1, 5, 2, 4, 3] * 2
+    _run_decode_windows([(n, WIDTH - 1 - n) for n in schedule])
+
+
+def test_zero_accepted_drafts_matches_non_speculative_decode(eager_replay):
+    """Reject all seven drafts repeatedly, including across replay flush/wrap."""
+    schedule = [(0, 0)] * (4 * WINDOW)
+    speculative = _run_decode_windows(schedule)
+    non_speculative = _run_decode_windows(schedule, width=1)
+    torch.testing.assert_close(speculative, non_speculative, atol=2e-6, rtol=2e-5)
+
+
 @torch.inference_mode()
-def test_mtp7_decode_state_matches_serial_accepted_tokens(eager_replay, first_accept):
-    """Rejected suffixes must not leak into the next conv/GDP/SDSA transaction."""
+def _run_decode_windows(schedule, *, width=WIDTH):
     torch.manual_seed(107)
-    mixer = _mixer()
+    mixer = _mixer(width)
     gdp_builder, indexer_builder, core_builder = _builders(mixer)
     slots = torch.tensor([3, 1], dtype=torch.int32)
     table = slots[:, None].clone()
@@ -374,21 +395,24 @@ def test_mtp7_decode_state_matches_serial_accepted_tokens(eager_replay, first_ac
         _write_pages(core_pool, core_tables[request], torch.arange(length), kv)
     null_state = tuple(t[0].clone() for t in (*mixer.kv_cache, *mixer.replayssm_cache))
     saw_flush = saw_wrap = saw_rejected_overwrite = False
-    # All acceptance counts, full acceptance, immediate rejection, and several wraps.
-    schedule = [first_accept, 8, 1, 7, 2, 6, 3, 5, 4] * 2
-    for step, accepted in enumerate(schedule):
+    snapshots = []
+    inputs = torch.Generator().manual_seed(108)
+    for step, drafts in enumerate(schedule):
+        assert all(0 <= n < width for n in drafts)
         order = torch.tensor([1, 0] if step % 2 else [0, 1])
         table.copy_(slots[order, None])
         before_lengths = lengths.clone()
         common = create_common_attn_metadata(
-            BatchSpec((lengths[order] + WIDTH).tolist(), [WIDTH, WIDTH]),
+            BatchSpec((lengths[order] + width).tolist(), [width, width]),
             PAGE,
             torch.device("cpu"),
         ).replace(is_prefilling=torch.zeros(2, dtype=torch.bool))
         metadata = gdp_builder.build(
             0,
             common.replace(block_table_tensor=table),
-            num_accepted_tokens=worker.num_accepted_tokens_gpu[order],
+            num_accepted_tokens=(
+                worker.num_accepted_tokens_gpu[order] if mixer.num_spec else None
+            ),
         )
         indexer = indexer_builder.build(
             0, common.replace(block_table_tensor=index_tables[order])
@@ -396,11 +420,18 @@ def test_mtp7_decode_state_matches_serial_accepted_tokens(eager_replay, first_ac
         core = core_builder.build(
             0, common.replace(block_table_tensor=core_tables[order])
         )
-        assert metadata.num_prefills == 0 and metadata.num_decode_tokens == 2 * WIDTH
-        assert indexer.num_decodes == 2 and indexer.decode_rows == WIDTH
-        x = torch.randn(2 * WIDTH, CHANNELS)
-        a, b = torch.randn(2 * WIDTH, HEADS), torch.randn(2 * WIDTH, HH, HEADS)
-        output = torch.full((2 * WIDTH, HEADS, VD), float("nan"))
+        assert metadata.num_prefills == 0 and metadata.num_decode_tokens == 2 * width
+        assert indexer.num_decodes == 2 and indexer.decode_rows == width
+        if not mixer.num_spec:
+            assert metadata.num_accepted_tokens is None
+        # Generate the same target inputs in both runs; only MTP sees the suffix.
+        x, a, b = (
+            torch.randn(2, WIDTH, *shape, generator=inputs)[:, :width]
+            .reshape(2 * width, *shape)
+            .contiguous()
+            for shape in ((CHANNELS,), (HEADS,), (HH, HEADS))
+        )
+        output = torch.full((2 * width, HEADS, VD), float("nan"))
         starts, counts = (
             mixer._replayssm_ring_start.clone(),
             mixer._replayssm_prev_num_accepted.clone(),
@@ -409,16 +440,19 @@ def test_mtp7_decode_state_matches_serial_accepted_tokens(eager_replay, first_ac
         # Forward may flush canonical state, but must not commit speculative tokens.
         torch.testing.assert_close(mixer._replayssm_ring_start, starts)
         torch.testing.assert_close(mixer._replayssm_prev_num_accepted, counts)
-        accepts = torch.tensor([accepted, 9 - accepted], dtype=torch.int32)
+        # Even zero accepted drafts processes one target input and samples one
+        # replacement token: the engine's accepted-position count is drafts + 1.
+        accepts = torch.tensor(drafts, dtype=torch.int32) + 1
+        request_snapshots = [None, None]
         for row, request in enumerate(order.tolist()):
-            span = slice(row * WIDTH, (row + 1) * WIDTH)
+            span = slice(row * width, (row + 1) * width)
             expected, state_steps = _serial(
                 histories[request], states[request], x[span], a[span], b[span], mixer
             )
             torch.testing.assert_close(output[span], expected, atol=2e-6, rtol=2e-5)
             n, old_len = int(accepts[row]), int(before_lengths[request])
             slot = int(slots[request])
-            if counts[slot] + WIDTH > WINDOW:
+            if counts[slot] + width > WINDOW:
                 saw_flush = True
                 torch.testing.assert_close(
                     mixer.kv_cache[1][slot], states[request], atol=2e-6, rtol=2e-5
@@ -435,8 +469,8 @@ def test_mtp7_decode_state_matches_serial_accepted_tokens(eager_replay, first_ac
             expected_kv = torch.stack(
                 (expected_keys * 0.7, expected_keys + x[span, : HEADS * VD]), dim=1
             )
-            positions = torch.arange(old_len, old_len + WIDTH)
-            if step and worker.num_accepted_tokens_gpu[request] < WIDTH:
+            positions = torch.arange(old_len, old_len + width)
+            if step and worker.num_accepted_tokens_gpu[request] < width:
                 assert torch.isfinite(
                     _read_pages(index_pool, indexer.block_table[row], positions[:1])
                 ).all()
@@ -445,13 +479,14 @@ def test_mtp7_decode_state_matches_serial_accepted_tokens(eager_replay, first_ac
             _write_pages(core_pool, core.block_table[row], positions, kv)
             all_keys = torch.cat((reference_keys[request], expected_keys))
             all_kv = torch.cat((reference_kv[request], expected_kv))
-            for token in range(WIDTH):
+            attention_outputs = []
+            for token in range(width):
                 if indexer.fused_lens[row] > 0:
                     end = int(indexer.fused_ends.reshape(-1, 128)[row, token])
                 else:
-                    end = int(indexer.dense_lens[row]) - WIDTH + token + 1
+                    end = int(indexer.dense_lens[row]) - width + token + 1
                 assert end == old_len + token + 1
-                assert indexer.token_requests[row * WIDTH + token] == row
+                assert indexer.token_requests[row * width + token] == row
                 visible = torch.arange(end)
                 actual_keys = _read_pages(index_pool, indexer.block_table[row], visible)
                 actual_kv = _read_pages(core_pool, core.block_table[row], visible)
@@ -469,11 +504,22 @@ def test_mtp7_decode_state_matches_serial_accepted_tokens(eager_replay, first_ac
                 )
                 torch.testing.assert_close(selected, ref_selected)
                 torch.testing.assert_close(attended, ref_attended, atol=2e-6, rtol=2e-5)
+                attention_outputs.append(attended)
             reference_keys[request], reference_kv[request] = (
                 all_keys[: old_len + n],
                 all_kv[: old_len + n],
             )
             lengths[request] += n
+            valid_positions = torch.arange(int(lengths[request]))
+            request_snapshots[request] = (
+                mixer.kv_cache[0][slot, :, n - 1 : n + 2].clone(),
+                output[span][:n].clone(),
+                torch.stack(attention_outputs[:n]),
+                _read_pages(
+                    index_pool, indexer.block_table[row], valid_positions
+                ).clone(),
+                _read_pages(core_pool, core.block_table[row], valid_positions).clone(),
+            )
         worker._replayssm_query_start_loc = common.query_start_loc
         worker.postprocess_state(order.int(), accepts, lengths)
         torch.testing.assert_close(worker.num_accepted_tokens_gpu[order], accepts)
@@ -489,6 +535,12 @@ def test_mtp7_decode_state_matches_serial_accepted_tokens(eager_replay, first_ac
         torch.testing.assert_close(
             mixer.kv_cache[1][[2, 4]], torch.stack(states), atol=2e-6, rtol=2e-5
         )
+        snapshots.append(
+            (lengths.clone(), mixer.kv_cache[1][[2, 4]].clone(), request_snapshots)
+        )
         for tensor, saved in zip((*mixer.kv_cache, *mixer.replayssm_cache), null_state):
             torch.testing.assert_close(tensor[0], saved, equal_nan=True)
-    assert saw_flush and saw_wrap and saw_rejected_overwrite
+    assert saw_flush and saw_wrap
+    if width > 1:
+        assert saw_rejected_overwrite
+    return snapshots
