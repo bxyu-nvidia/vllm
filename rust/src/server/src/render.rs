@@ -46,6 +46,7 @@ impl RenderConfig {
     /// Validate configuration before initializing renderer/tokenizer backends
     /// or binding a listener.
     pub fn validate(&self) -> Result<()> {
+        crate::body_limit::request_body_limit()?;
         vllm_chat::validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
         if self.max_logprobs.is_some_and(|value| value < -1) {
             bail!("max_logprobs must be non-negative or -1");
