@@ -298,6 +298,7 @@ impl Config {
     /// Validate frontend configuration that can be checked before engine
     /// startup.
     pub fn validate(&self) -> Result<()> {
+        crate::body_limit::request_body_limit()?;
         vllm_chat::validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
         self.cors.validate()?;
         if let Some(tls) = &self.tls {

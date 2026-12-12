@@ -445,6 +445,9 @@ fn fake_chat_tokenizer() -> TestTokenizer {
     TestTokenizer::new()
         .with_bos_token("<bos>", FAKE_BOS_TOKEN_ID)
         .with_regular_token("<image>", 999)
+        .with_regular_token("<nemo:img>", 1000)
+        .with_regular_token("<nemo:img_break>", 1001)
+        .with_regular_token("<nemo:/img>", 1002)
         .with_regular_token("<|image_pad|>", 151655)
         .with_regular_token("<think>", 0xF001)
         .with_regular_token("</think>", 0xF002)
@@ -8712,4 +8715,67 @@ async fn chat_prefix_alignment_validates_final_context_length() {
         body["error"]["message"].as_str().unwrap().contains("maximum context length"),
         "{body}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn non_stream_nt4_image_request_reaches_engine_and_returns_completion() {
+    use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.json");
+    let processor = directory.path().join("processor_config.json");
+    fs::write(
+        &config,
+        json!({"model_type":"nemotron4", "image_token_id":1000,
+        "vision_config":{"patch_size":14}, "spatial_merge_size":2})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &processor,
+        json!({"image_token":"<nemo:img>",
+        "image_break_token":"<nemo:img_break>", "image_end_token":"<nemo:/img>"})
+        .to_string(),
+    )
+    .unwrap();
+    let info = vllm_chat::multimodal::MultimodalModelInfo::from_paths(
+        "nt4".into(),
+        Some("nemotron4".into()),
+        vllm_chat::multimodal::MultimodalConfigFiles {
+            config: Some(&config),
+            processor_config: Some(&processor),
+            ..Default::default()
+        },
+        Arc::new(fake_chat_tokenizer()),
+        Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let (app, engine_task) = test_app_with_backend_and_engine_request_check(
+        Arc::new(FakeChatBackend::with_multimodal_model_info(info)),
+        |request| {
+            let tokens = request.prompt_token_ids.as_ref().unwrap();
+            assert!(tokens.windows(2).any(|pair| pair == [1000, 1002]));
+            let features = request.mm_features.as_ref().unwrap();
+            assert_eq!(features.len(), 1);
+            assert_eq!(features[0].mm_position.length, 2);
+            let data = features[0].data.as_ref().unwrap();
+            let Some(MmKwargValue::Tensor(pixels)) = &data["pixel_values"].data else {
+                panic!("image tensor")
+            };
+            assert_eq!(pixels.shape, vec![3, 28, 28]);
+        },
+    )
+    .await;
+    let response = app.clone().call(Request::builder().method("POST")
+        .uri("/v1/chat/completions").header("content-type","application/json")
+        .body(Body::from(json!({"model":"Qwen/Qwen1.5-0.5B-Chat","messages":[{
+            "role":"user","content":[{"type":"text","text":"Describe "},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}}]
+        }]}).to_string())).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    engine_task.await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "hi");
 }

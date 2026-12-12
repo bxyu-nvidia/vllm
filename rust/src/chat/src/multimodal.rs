@@ -42,6 +42,7 @@ mod expand;
 mod image;
 mod input;
 mod item;
+mod nemotron4;
 mod preprocessed;
 mod tensor;
 mod timing;
@@ -133,7 +134,12 @@ impl MultimodalModelContext {
     /// Resolve a static model processor spec for one loaded model.
     fn resolve_model_spec(&self) -> Option<&'static dyn ModelProcessorSpec> {
         static REGISTRY: LazyLock<ModelRegistry> = LazyLock::new(ModelRegistry::new);
-        REGISTRY.lookup(&self.metadata())
+        static NEMOTRON4: nemotron4::Nemotron4Spec = nemotron4::Nemotron4Spec;
+        if NEMOTRON4.matches(&self.metadata()) {
+            Some(&NEMOTRON4)
+        } else {
+            REGISTRY.lookup(&self.metadata())
+        }
     }
 
     /// Build a vision preprocessor for one loaded model and modality.
@@ -355,7 +361,7 @@ impl MultimodalModelInfo {
         tokenizer: DynTokenizer,
         limit_mm_per_prompt: MmLimitPerPrompt,
     ) -> Result<Option<Self>> {
-        let config = match files.config {
+        let mut config: serde_json::Value = match files.config {
             Some(path) => {
                 let text = fs::read_to_string(path)
                     .map_err(|error| multimodal!("failed to read config.json: {error}"))?;
@@ -378,6 +384,15 @@ impl MultimodalModelInfo {
             "video_processor",
         )?
         .unwrap_or_else(|| preprocessor_config.clone());
+
+        if config["model_type"] == "nemotron4"
+            && let Some(path) = files.processor_config
+        {
+            let text = fs::read_to_string(path)
+                .map_err(|error| multimodal!("failed to read processor_config.json: {error}"))?;
+            config["_processor_config"] = serde_json::from_str(&text)
+                .map_err(|error| multimodal!("failed to parse processor_config.json: {error}"))?;
+        }
 
         let context = MultimodalModelContext {
             model_id,
