@@ -63,17 +63,22 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncCalculator,
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
+    get_temporal_copy_spec,
     is_conv_state_dim_first,
 )
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
 )
+from vllm.model_executor.layers.mamba.ops.gdp_hidden_replayssm import (
+    store_hidden_prefill_context,
+    sync_hidden_context,
+)
 from vllm.model_executor.layers.mamba.ops.gdp_replayssm import (
     gdp_replayssm_decode,
     gdp_replayssm_materialize,
+    gdp_replayssm_prefill_inputs,
 )
-from vllm.model_executor.layers.mamba.ops.ssd_checkpoint import store_prefill_checkpoint
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -83,6 +88,7 @@ from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.sequence import IntermediateTensors
 from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
+from vllm.third_party.flash_linear_attention.ops.l2norm import USE_DEFAULT_FLA_NORM
 from vllm.transformers_utils.configs.nemotron4 import Nemotron4TextConfig
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -91,6 +97,7 @@ from vllm.v1.attention.backends.gdp_attn import GDPAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+from vllm.v1.worker.workspace import current_workspace_manager
 
 from .interfaces import (
     IsHybrid,
@@ -112,6 +119,10 @@ from .utils import (
 _NVFP4_INDEXER = os.environ.get("VLLM_NVFP4_SDSA", "").lower() in ("1", "true")
 
 logger = init_logger(__name__)
+
+
+def _hidden_replay_enabled(cache_config):
+    return cache_config.use_replayssm and envs.VLLM_GDP_REPLAY_HIDDEN_INPUTS
 
 
 class Nemotron4ClampedActivation(nn.Module):
@@ -474,6 +485,21 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
         self.replayssm_kind = "gdp"
         self.replayssm_buffer_len: int = vllm_config.cache_config.replayssm_buffer_len
         self.mamba_config = vllm_config.mamba_config
+        self.use_hidden_replayssm = _hidden_replay_enabled(vllm_config.cache_config)
+        self.replayssm_max_batch = vllm_config.scheduler_config.max_num_seqs
+        self._replayssm_history_slots: torch.Tensor | None = None
+        if self.use_hidden_replayssm:
+            if (self.key_head_dim, self.head_dim, self.conv_kernel_size) != (
+                128,
+                64,
+                4,
+            ):
+                raise ValueError("Hidden GDP replay requires K128/V64/conv4")
+            if model_config.dtype != torch.bfloat16:
+                raise ValueError("Hidden GDP replay requires BF16 projection inputs")
+            if self.num_groups != self.num_heads:
+                raise ValueError("Hidden GDP replay requires one key group per head")
+            self.kv_cache += (torch.tensor([]),)
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
@@ -485,15 +511,18 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         assert self.model_config is not None and self.cache_config is not None
-        return MambaStateDtypeCalculator.gated_delta_product_state_dtype(
+        result = MambaStateDtypeCalculator.gated_delta_product_state_dtype(
             self.model_config.dtype,
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
         )
+        return (
+            result + (self.model_config.dtype,) if self.use_hidden_replayssm else result
+        )
 
     def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
         # The calculator shards internally, so feed it the unsharded counts.
-        return MambaStateShapeCalculator.gated_delta_product_state_shape(
+        result = MambaStateShapeCalculator.gated_delta_product_state_shape(
             get_tensor_model_parallel_world_size(),
             self.config.gdp_num_groups,
             self.config.gdp_num_heads,
@@ -503,11 +532,32 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
             self.num_householder,
             self.num_spec,
         )
+        return (
+            result + ((3, self.config.hidden_size),)
+            if self.use_hidden_replayssm
+            else result
+        )
+
+    @property
+    def replayssm_commit_first_token(self) -> bool:
+        """Native W0 can retain the first, unconditionally accepted input token."""
+        state = self.kv_cache[1]
+        return (
+            self.use_replayssm
+            and not self.use_hidden_replayssm
+            and self.replayssm_buffer_len == 0
+            and state.is_cuda
+            and state.shape[-2:] == (64, 128)
+            and self.model_config.dtype == torch.bfloat16
+        )
 
     def get_replayssm_state_shape(self) -> tuple[tuple[int, ...], ...]:
         if not self.use_replayssm:
             return ()
         length = self.replayssm_buffer_len + 1 + self.num_spec
+        if self.use_hidden_replayssm:
+            history = max(self.replayssm_buffer_len, 1 + self.num_spec)
+            return ((history + 1 + self.num_spec + 3, self.config.hidden_size),)
         return (
             (self.num_heads, length, self.num_householder, self.key_head_dim),
             (self.num_heads, length, self.num_householder, self.head_dim),
@@ -519,22 +569,116 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
         if not self.use_replayssm:
             return ()
         assert self.model_config is not None
-        return (self.model_config.dtype,) * 2 + (torch.float32,) * 2
+        if self.use_hidden_replayssm:
+            return (self.model_config.dtype,)
+        # Native W0 caches the exact FP32 Householder corrections. The pool
+        # remains bounded by live requests; physical prefix slots hold no history.
+        value_dtype = self.model_config.dtype
+        if (
+            self.replayssm_buffer_len == 0
+            and self.model_config.dtype == torch.bfloat16
+            and (self.key_head_dim, self.head_dim) == (128, 64)
+            and 1 <= self.num_householder <= 4
+        ):
+            value_dtype = torch.float32
+        return (self.model_config.dtype, value_dtype, torch.float32, torch.float32)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         spec = super().get_kv_cache_spec(vllm_config)
         if self.use_replayssm and isinstance(spec, MambaSpec):
             return replace(
-                spec, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=1
+                spec,
+                # cuDNN exports only the final state. Preserve ordinary GDP's
+                # scheduler-aligned chunks instead of splitting every layer.
+                num_prefill_checkpoint_blocks=0,
+                prefill_checkpoint_alignment=None,
+                replayssm_pool_size=(
+                    self.replayssm_max_batch
+                    if self.cache_config.mamba_cache_mode == "align"
+                    else 0
+                ),
             )
         return spec
 
+    def _hidden_replay_scratch(self, batch):
+        from flashinfer.mamba import allocate_checkpointing_gdp_scratch
+
+        # Sequential GDP layers share this resource; workspace lanes isolate
+        # overlapping microbatches. Reserve before memory profiling/graph capture.
+        key = (
+            "gdp_hidden_replay",
+            self.config.hidden_size,
+            self.num_heads,
+            self.num_householder,
+            self.replayssm_buffer_len,
+            self.replayssm_max_batch,
+        )
+        scratch = current_workspace_manager().get_persistent_resource(
+            key,
+            lambda: allocate_checkpointing_gdp_scratch(
+                self.replayssm_max_batch,
+                self.config.hidden_size,
+                self.num_heads,
+                self.num_householder,
+                max(self.replayssm_buffer_len, 1 + self.num_spec),
+                device=self.A_log.device,
+            ),
+        )
+        assert batch <= self.replayssm_max_batch
+        return tuple(x[:batch] for x in scratch)
+
     def materialize_replayssm(self, src, dst, start, count):
+        if self.use_hidden_replayssm:
+            from flashinfer.mamba import gdp_replayssm_materialize as materialize
+
+            materialize(
+                self.kv_cache[1],
+                self.replayssm_cache[0],
+                src,
+                dst,
+                start,
+                count,
+                self.in_proj.weight,
+                self.conv1d.weight[:, 0, :],
+                self.A_log,
+                self.dt_bias,
+                self._hidden_replay_scratch(src.numel()),
+                num_householder=self.num_householder,
+                g_clamp_value=self.g_clamp_value,
+                pad_slot_id=NULL_BLOCK_ID,
+                history_slot_indices=getattr(self, "_replayssm_history_slots", None),
+                canonical_context=(
+                    self.kv_cache[2]
+                    if getattr(self, "_replayssm_history_slots", None) is not None
+                    else None
+                ),
+            )
+            if getattr(self, "_replayssm_history_slots", None) is not None:
+                return
+            sync_hidden_context(
+                self.kv_cache[2],
+                self.replayssm_cache[0],
+                dst,
+                None,
+                count,
+                None,
+                self.replayssm_buffer_len,
+                2,
+            )
+            return
         gdp_replayssm_materialize(
-            self.kv_cache[1], self.replayssm_cache, src, dst, start, count
+            self.kv_cache[1],
+            self.replayssm_cache,
+            src,
+            dst,
+            start,
+            count,
+            history_slot_indices=getattr(self, "_replayssm_history_slots", None),
         )
 
-    def _forward_replayssm(self, metadata, mixed_vkq, b, a, core_out):
+    def _forward_replayssm(
+        self, metadata, mixed_vkq, b, a, core_out, hidden_states=None
+    ):
         conv = self.kv_cache[0]
         if not is_conv_state_dim_first():
             conv = conv.transpose(-1, -2)
@@ -561,23 +705,81 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
                 out=torch.empty_like(mixed_vkq[:nd]),
             )
             v, k, q = self._split_heads(mixed, l2norm_qk=False)
-            gdp_replayssm_decode(
-                self.kv_cache[1],
-                self.replayssm_cache,
-                self._replayssm_ring_start,
-                self._replayssm_prev_num_accepted,
-                q,
-                k,
-                v,
-                a[:nd],
-                b[:nd],
-                self.A_log,
-                self.dt_bias,
-                slots,
-                cu,
-                core_out[:nd],
-                self.replayssm_buffer_len,
-            )
+            if self.use_hidden_replayssm:
+                from flashinfer.mamba import checkpointing_gdp
+
+                assert hidden_states is not None
+                sync_hidden_context(
+                    self.kv_cache[2],
+                    self.replayssm_cache[0],
+                    slots,
+                    self._replayssm_ring_start,
+                    self._replayssm_prev_num_accepted,
+                    cu,
+                    self.replayssm_buffer_len,
+                    0,
+                    history_slots=getattr(self, "_replayssm_history_slots", None),
+                )
+                checkpointing_gdp(
+                    self.kv_cache[1],
+                    self.replayssm_cache[0],
+                    self._replayssm_ring_start,
+                    self._replayssm_prev_num_accepted,
+                    hidden_states[:nd].unsqueeze(0),
+                    q.unsqueeze(0),
+                    k.unsqueeze(0),
+                    v.unsqueeze(0),
+                    a[:nd].unsqueeze(0),
+                    b[:nd].reshape(1, nd, self.num_householder, self.num_heads),
+                    self.A_log,
+                    self.dt_bias,
+                    self.in_proj.weight,
+                    weight,
+                    core_out[:nd].unsqueeze(0),
+                    slots,
+                    self._hidden_replay_scratch(slots.numel()),
+                    num_householder=self.num_householder,
+                    g_clamp_value=self.g_clamp_value,
+                    pad_slot_id=NULL_BLOCK_ID,
+                    cu_seqlens=cu,
+                    logical_window=self.replayssm_buffer_len,
+                    history_slot_indices=getattr(
+                        self, "_replayssm_history_slots", None
+                    ),
+                )
+                sync_hidden_context(
+                    self.kv_cache[2],
+                    self.replayssm_cache[0],
+                    slots,
+                    self._replayssm_ring_start,
+                    self._replayssm_prev_num_accepted,
+                    cu,
+                    self.replayssm_buffer_len,
+                    1,
+                    history_slots=getattr(self, "_replayssm_history_slots", None),
+                )
+            else:
+                gdp_replayssm_decode(
+                    self.kv_cache[1],
+                    self.replayssm_cache,
+                    self._replayssm_ring_start,
+                    self._replayssm_prev_num_accepted,
+                    q,
+                    k,
+                    v,
+                    a[:nd],
+                    b[:nd],
+                    self.A_log,
+                    self.dt_bias,
+                    slots,
+                    cu,
+                    core_out[:nd],
+                    self.replayssm_buffer_len,
+                    commit_first_token=self.replayssm_commit_first_token,
+                    history_slot_indices=getattr(
+                        self, "_replayssm_history_slots", None
+                    ),
+                )
         if metadata.num_prefills:
             count = metadata.num_prefill_tokens
             self._prefill_replayssm(
@@ -588,19 +790,44 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
                 conv,
                 weight,
                 core_out[nd : nd + count],
+                None if hidden_states is None else hidden_states[nd : nd + count],
             )
 
-    def _prefill_replayssm(self, metadata, mixed, b, a, conv, weight, output):
+    def _prefill_replayssm(
+        self, metadata, mixed, b, a, conv, weight, output, hidden_states=None
+    ):
         from flashinfer.gdp_prefill import chunk_gated_delta_product
 
         slots = metadata.state_indices_tensor_p
         has_initial = metadata.has_initial_states_p
         cu = metadata.query_start_loc_p
         assert slots is not None and has_initial is not None and cu is not None
+        if self.use_hidden_replayssm:
+            assert hidden_states is not None
+            store_hidden_prefill_context(
+                hidden_states,
+                self.kv_cache[2],
+                slots,
+                cu,
+                has_initial,
+                None,
+            )
+            # Prefill resets replay cursors to zero. Seed now because its final
+            # checkpoint may be published before the first decode import.
+            sync_hidden_context(
+                self.kv_cache[2],
+                self.replayssm_cache[0],
+                slots,
+                None,
+                None,
+                None,
+                self.replayssm_buffer_len,
+                3,
+                history_slots=getattr(self, "_replayssm_history_slots", None),
+            )
         initial = torch.where(
             has_initial[:, None, None, None], self.kv_cache[1][slots], 0
         ).contiguous()
-        raw = mixed.transpose(0, 1).clone() if metadata.checkpoint_meta else None
         mixed = causal_conv1d_fn(
             mixed.transpose(0, 1),
             weight,
@@ -612,11 +839,25 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
             query_start_loc=cu,
             metadata=metadata,
         ).transpose(0, 1)
-        v, k, q = self._split_heads(mixed)
+        if (
+            not USE_DEFAULT_FLA_NORM
+            and mixed.dtype == torch.bfloat16
+            and mixed.stride(-1) == 1
+            and self.key_head_dim == 128
+            and self.head_dim == 64
+            and self.num_groups == self.num_heads
+            and 1 <= self.num_householder <= 4
+        ):
+            v, k, q = gdp_replayssm_prefill_inputs(
+                mixed, self.num_heads, self.num_householder
+            )
+        else:
+            v, k, q = self._split_heads(mixed)
         decay = (
             -self.A_log.exp() * nn.functional.softplus(a.float() + self.dt_bias)
         ).exp()
         beta = b.reshape(-1, self.num_householder, self.num_heads).sigmoid().float()
+
         _, final = chunk_gated_delta_product(
             q=q,
             k=k.flatten(0, 1),
@@ -632,42 +873,16 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
             output=output,
         )
         self.kv_cache[1][slots] = final
-        if metadata.checkpoint_meta is not None:
-            # Export the scheduler's exact internal boundary, including conv history.
-            # Prefix-only recomputation avoids changing FlashInfer's prefill ABI.
-            tokens, rows = metadata.checkpoint_tokens, metadata.checkpoint_rows
-            assert tokens is not None and rows is not None and raw is not None
-            _, checkpoints = chunk_gated_delta_product(
-                q=q[tokens].contiguous(),
-                k=k[tokens].flatten(0, 1).contiguous(),
-                v=v[tokens].flatten(0, 1).contiguous(),
-                g=decay[tokens].contiguous(),
-                beta=beta[tokens].flatten(0, 1).contiguous(),
-                num_householder=self.num_householder,
-                initial_state=initial[rows],
-                output_final_state=True,
-                cu_seqlens=metadata.checkpoint_cu,
-                cu_seqlens_cpu=metadata.checkpoint_cu_cpu,
-                use_qk_l2norm_in_kernel=False,
-            )
-            store_prefill_checkpoint(
-                metadata.checkpoint_meta,
-                metadata.checkpoint_state_rows,
-                raw,
-                conv,
-                checkpoints,
-                self.kv_cache[1],
-                cu,
-                state_len=self.conv_kernel_size - 1,
-            )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Only the conv and the recurrence need the mamba metadata, so only they
         # sit in the opaque op; inductor fuses the projections' glue and the norm.
         projected, _ = self.in_proj(hidden_states)
-        return self._forward_projected(projected)
+        return self._forward_projected(projected, hidden_states)
 
-    def _forward_projected(self, projected: torch.Tensor) -> torch.Tensor:
+    def _forward_projected(
+        self, projected: torch.Tensor, hidden_states: torch.Tensor | None = None
+    ) -> torch.Tensor:
         num_tokens = projected.size(0)
         gate, mixed_vkq, b, a = projected.split(
             [
@@ -693,7 +908,12 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
         # the projection, which `contiguous` keeps as-is, and the GDP kernels need
         # them 16-byte aligned. Copying here lets inductor fuse the copies.
         torch.ops.vllm.nemotron4_gdp(
-            mixed_vkq, b.clone(), a.clone(), core_out, self.prefix
+            mixed_vkq,
+            b.clone(),
+            a.clone(),
+            core_out,
+            self.prefix,
+            hidden_states if self.use_hidden_replayssm else None,
         )
         core_out = self.norm(core_out.reshape(num_tokens, self.value_dim), gate)
         output, _ = self.out_proj(core_out)
@@ -723,7 +943,10 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
         b: torch.Tensor,
         a: torch.Tensor,
         core_out: torch.Tensor,
+        hidden_states: torch.Tensor | None = None,
     ) -> None:
+        if self.use_hidden_replayssm:
+            self._hidden_replay_scratch(self.replayssm_max_batch)
         context_metadata = get_forward_context().attn_metadata
         metadata = (
             context_metadata.get(self.prefix)
@@ -731,7 +954,7 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
             else context_metadata
         )
         if isinstance(metadata, GDPAttentionMetadata):
-            self._forward_replayssm(metadata, mixed_vkq, b, a, core_out)
+            self._forward_replayssm(metadata, mixed_vkq, b, a, core_out, hidden_states)
             return
         if not isinstance(metadata, GDNAttentionMetadata):
             # Profile and warmup runs carry no mamba metadata.
@@ -1073,9 +1296,10 @@ def nemotron4_gdp(
     a: torch.Tensor,
     core_out: torch.Tensor,
     layer_name: str,
+    hidden_states: torch.Tensor | None = None,
 ) -> None:
     self = get_forward_context().no_compile_layers[layer_name]
-    self._forward(mixed_vkq, b, a, core_out)
+    self._forward(mixed_vkq, b, a, core_out, hidden_states)
 
 
 direct_register_custom_op(
@@ -1973,18 +2197,23 @@ class Nemotron4ForCausalLM(
     def get_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[torch.dtype, ...]:
-        return MambaStateDtypeCalculator.gated_delta_product_state_dtype(
+        result = MambaStateDtypeCalculator.gated_delta_product_state_dtype(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
+        )
+        return (
+            result + (vllm_config.model_config.dtype,)
+            if _hidden_replay_enabled(vllm_config.cache_config)
+            else result
         )
 
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: VllmConfig
-    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+    ) -> tuple[tuple[int, ...], ...]:
         config = vllm_config.model_config.hf_text_config
-        return MambaStateShapeCalculator.gated_delta_product_state_shape(
+        result = MambaStateShapeCalculator.gated_delta_product_state_shape(
             vllm_config.parallel_config.tensor_parallel_size,
             config.gdp_num_groups,
             config.gdp_num_heads,
@@ -1994,10 +2223,28 @@ class Nemotron4ForCausalLM(
             config.gdp_num_householder,
             vllm_config.num_speculative_tokens,
         )
+        return (
+            result + ((3, config.hidden_size),)
+            if _hidden_replay_enabled(vllm_config.cache_config)
+            else result
+        )
 
     @classmethod
-    def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
+    def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, ...]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
+
+    @classmethod
+    def get_mamba_state_copy_funcs(cls, mamba_types):
+        # Workers may request this mapping outside a current-config context.
+        # GDP identifies ReplaySSM; ordinary CAKE uses GDN_ATTN.
+        base = cls.get_mamba_state_copy_func()
+        return {
+            kind: base + (get_temporal_copy_spec,)
+            if kind == MambaAttentionBackendEnum.GDP
+            and envs.VLLM_GDP_REPLAY_HIDDEN_INPUTS
+            else base
+            for kind in mamba_types
+        }
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

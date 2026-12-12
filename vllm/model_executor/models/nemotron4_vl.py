@@ -1330,3 +1330,4 @@ class Nemotron4ForConditionalGeneration(
         Nemotron4ForCausalLM.get_mamba_state_shape_from_config
     )
     get_mamba_state_copy_func = Nemotron4ForCausalLM.get_mamba_state_copy_func
+    get_mamba_state_copy_funcs = Nemotron4ForCausalLM.get_mamba_state_copy_funcs

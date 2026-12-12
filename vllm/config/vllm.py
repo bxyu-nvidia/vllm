@@ -483,6 +483,15 @@ class VllmConfig:
             vllm_factors.append(self.cache_config.compute_hash())
         else:
             vllm_factors.append("None")
+        if (
+            self.model_config
+            and self.cache_config
+            and self.cache_config.use_replayssm
+            and self.model_config.hf_text_config.model_type == "nemotron4_text"
+        ):
+            # Invalidate compiled graphs and persisted memory plans when GDP's
+            # request-history representation changes, including hidden replay.
+            vllm_factors.append(("gdp_history_v2", envs.VLLM_GDP_REPLAY_HIDDEN_INPUTS))
         if self.parallel_config:
             vllm_factors.append(self.parallel_config.compute_hash())
         else:
@@ -3400,6 +3409,8 @@ class VllmConfig:
         is_gdp_model = self.model_config is not None and (
             self.model_config.hf_text_config.model_type == "nemotron4_text"
         )
+        if self.cache_config.replayssm_buffer_len == 0 and not is_gdp_model:
+            raise ValueError("A zero ReplaySSM window requires GDP replay")
         if is_gdp_model:
             if self.mamba_config.backend != MambaBackendEnum.FLASHINFER:
                 raise ValueError("GDP ReplaySSM requires --mamba-backend flashinfer")
@@ -3473,7 +3484,10 @@ class VllmConfig:
                 )
             if use_mamba_replayssm_spec:
                 query_len = 1 + self.num_speculative_tokens
-                if self.cache_config.replayssm_buffer_len < query_len:
+                if (
+                    self.cache_config.replayssm_buffer_len < query_len
+                    and not is_gdp_model
+                ):
                     raise ValueError(
                         "FlashInfer ReplaySSM speculative decoding requires "
                         "--replayssm-buffer-len >= 1 + num_speculative_tokens "

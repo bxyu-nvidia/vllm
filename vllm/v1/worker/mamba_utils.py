@@ -1553,6 +1553,13 @@ def preprocess_mamba(
         if fused.ctx.replayssm is None:
             fused.token_bias.np[:num_reqs] = 0
 
+    request_history_slots = None
+    if fused is not None and fused.ctx.replayssm is not None:
+        request_history_slots = fused.ctx.replayssm.assign_history_slots(
+            input_batch.req_ids,
+            requests.keys() & mamba_state_idx.keys(),
+        )
+
     for i, req_id in enumerate(input_batch.req_ids):
         req_state = requests[req_id]
         prev_state_idx = mamba_state_idx.get(req_id)
@@ -1626,6 +1633,7 @@ def preprocess_mamba(
                 dst_cols=fused.state_idx.gpu,
                 initial_state_cols=fused.ctx.initial_state_col_buf.gpu,
                 num_reqs=num_reqs,
+                request_history_slots=request_history_slots,
             )
             fused.ctx.replayssm.reset_new_slots(
                 idx_mapping=None,

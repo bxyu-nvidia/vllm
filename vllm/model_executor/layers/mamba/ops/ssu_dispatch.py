@@ -10,7 +10,7 @@ the backend defaults to 'cpu'.
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from typing import Any, NamedTuple
 
@@ -19,6 +19,7 @@ import torch
 from vllm.config.mamba import MambaBackendEnum, MambaConfig, MambaSSUAlgorithm
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
@@ -89,6 +90,30 @@ def _reset_new_replayssm_slots_kernel(
     fresh = valid_dst & ~valid_src
     tl.store(tracker_start + dst_slot, 0, mask=fresh)
     tl.store(tracker_committed + dst_slot, 0, mask=fresh)
+
+
+@triton.jit
+def _assign_replayssm_history_slots_kernel(
+    idx_mapping,
+    dst_cols,
+    block_table,
+    request_history_slots,
+    history_slots,
+    block_table_stride: tl.int64,
+    HAS_IDX_MAPPING: tl.constexpr,
+    PAD_SLOT_ID: tl.constexpr,
+):
+    row = tl.program_id(0)
+    req = tl.load(idx_mapping + row) if HAS_IDX_MAPPING else row
+    if req < 0:
+        return
+    col = tl.load(dst_cols + req)
+    if col < 0:
+        return
+    slot = tl.load(block_table + row * block_table_stride + col)
+    history = tl.load(request_history_slots + row)
+    if slot != PAD_SLOT_ID and history >= 0:
+        tl.store(history_slots + slot, history)
 
 
 @triton.jit
@@ -172,6 +197,7 @@ def _postprocess_replayssm_kernel(
     LIVE_COL_IS_ZERO: tl.constexpr,
     is_prefill_tail=None,
     HAS_PREFILL_TAIL: tl.constexpr = False,
+    COMMIT_FIRST_TOKEN: tl.constexpr = False,
 ) -> None:
     """Commit a completed step and prepare an optional prefix snapshot."""
     batch_idx = tl.program_id(0)
@@ -281,10 +307,14 @@ def _postprocess_replayssm_kernel(
         checkpointed = old_committed + query_len > LOGICAL_WINDOW
         next_start = tl.where(
             checkpointed,
-            (old_start + old_committed) % RING_BUFFER_LEN,
+            (old_start + old_committed + int(COMMIT_FIRST_TOKEN)) % RING_BUFFER_LEN,
             old_start,
         )
-        next_committed = tl.where(checkpointed, accepted, old_committed + accepted)
+        next_committed = tl.where(
+            checkpointed,
+            accepted - int(COMMIT_FIRST_TOKEN),
+            old_committed + accepted,
+        )
         tl.store(tracker_start + live_slot, next_start)
         tl.store(tracker_committed + live_slot, next_committed)
 
@@ -293,7 +323,8 @@ def _postprocess_replayssm_kernel(
             tl.store(
                 plan_flush_count + batch_idx,
                 tl.where(tail_checkpoint, accepted, accept_token_bias + 1)
-                + tl.where(checkpointed, 0, old_committed),
+                + tl.where(checkpointed, 0, old_committed)
+                - int(COMMIT_FIRST_TOKEN),
             )
 
     # The published destination is canonical and therefore has no live replay.
@@ -343,9 +374,16 @@ class _ReplaySSMMigrationTables(NamedTuple):
         # copy a whole backing allocation or a neighboring layer's slice.
         tensors: dict[int, torch.Tensor] = {}
         for mixer in mixers:
+            # Request-owned rings stay at the same history index when their
+            # canonical physical block moves or is copied for prefix caching.
+            rings = (
+                mixer.replayssm_cache
+                if getattr(mixer, "_replayssm_history_slots", None) is None
+                else ()
+            )
             for tensor in (
                 *mixer.kv_cache,
-                *mixer.replayssm_cache,
+                *rings,
                 mixer._replayssm_ring_start,
                 mixer._replayssm_prev_num_accepted,
             ):
@@ -385,6 +423,42 @@ class _ReplaySSMMaterializeTables(NamedTuple):
     state_scale_slot_strides: torch.Tensor
 
 
+class _GDPReplaySSMMaterializeTables(NamedTuple):
+    pointers: torch.Tensor
+    slot_strides: torch.Tensor
+    dependency_inputs: list[torch.Tensor]
+    dependency_outputs: list[torch.Tensor]
+
+    @classmethod
+    def create(cls, mixers):
+        first = mixers[0]
+        state = first.kv_cache[1]
+        if (
+            getattr(first, "replayssm_kind", None) != "gdp"
+            or getattr(first, "use_hidden_replayssm", False)
+            or not state.is_cuda
+            or state.dtype != torch.float32
+            or state.shape[-2:] != (64, 128)
+            or first.replayssm_cache[0].dtype != torch.bfloat16
+        ):
+            return None
+        rows = [(m.kv_cache[1], *m.replayssm_cache) for m in mixers]
+        return cls(
+            pointers=torch.tensor(
+                [[value.data_ptr() for value in row] for row in rows],
+                dtype=torch.int64,
+                device=state.device,
+            ),
+            slot_strides=torch.tensor(
+                [[value.stride(0) for value in row] for row in rows],
+                dtype=torch.int64,
+                device=state.device,
+            ),
+            dependency_inputs=[value for row in rows for value in row[1:]],
+            dependency_outputs=[row[0] for row in rows],
+        )
+
+
 @dataclass
 class _ReplaySSMGroupContext:
     """ReplaySSM state sharing one physical cache-slot namespace."""
@@ -405,6 +479,12 @@ class _ReplaySSMGroupContext:
     logical_window: int
     ring_buffer_len: int
     materialize_prefixes: bool
+    # Plans beyond the current batch retain values from earlier steps. GDP's
+    # per-layer materializer must never consume those inactive request rows.
+    num_materialize_reqs: int = 0
+    commit_first_token: bool = False
+    history_slots: torch.Tensor | None = None
+    gdp_materialize_tables: _GDPReplaySSMMaterializeTables | None = None
 
     @classmethod
     def create(
@@ -427,6 +507,7 @@ class _ReplaySSMGroupContext:
             ring_start=first._replayssm_ring_start,
             num_committed=first._replayssm_prev_num_accepted,
             migration_tables=_ReplaySSMMigrationTables.create(mixers),
+            gdp_materialize_tables=_GDPReplaySSMMaterializeTables.create(mixers),
             materialize_tables=None
             if getattr(first, "replayssm_kind", None) == "gdp"
             else _ReplaySSMMaterializeTables(
@@ -472,8 +553,14 @@ class _ReplaySSMGroupContext:
             max_num_reqs=max_num_reqs,
             mamba_block_size=mamba_block_size,
             logical_window=int(first.replayssm_buffer_len),
-            ring_buffer_len=first_x.size(2),
+            commit_first_token=bool(
+                getattr(first, "replayssm_commit_first_token", False)
+            ),
+            ring_buffer_len=first_x.size(
+                1 if getattr(first, "use_hidden_replayssm", False) else 2
+            ),
             materialize_prefixes=cache_mode == "align",
+            history_slots=getattr(first, "_replayssm_history_slots", None),
         )
 
     def reset_new_slots(
@@ -507,6 +594,7 @@ class _ReplaySSMGroupContext:
         dst_cols: torch.Tensor,
         initial_state_cols: torch.Tensor,
         num_reqs: int,
+        request_history_slots: torch.Tensor | None = None,
     ) -> None:
         """Move state at the worker's actual block transition.
 
@@ -517,6 +605,21 @@ class _ReplaySSMGroupContext:
         """
         if num_reqs == 0:
             return
+        if self.history_slots is not None:
+            if request_history_slots is None:
+                raise ValueError(
+                    "Live ReplaySSM history requires request-owned slot indices"
+                )
+            _assign_replayssm_history_slots_kernel[(num_reqs,)](
+                idx_mapping,
+                dst_cols,
+                self.block_table,
+                request_history_slots,
+                self.history_slots,
+                self.block_table.stride(0),
+                HAS_IDX_MAPPING=idx_mapping is not None,
+                PAD_SLOT_ID=NULL_BLOCK_ID,
+            )
         tables = self.migration_tables
         _migrate_replayssm_slots_kernel[(num_reqs, 8)](
             idx_mapping,
@@ -548,6 +651,7 @@ class _ReplaySSMGroupContext:
         is_prefill_tail: torch.Tensor | None = None,
     ) -> None:
         """Commit a completed step and prepare an optional prefix snapshot."""
+        self.num_materialize_reqs = num_reqs
         if num_reqs == 0:
             return
         _postprocess_replayssm_kernel[(num_reqs,)](
@@ -578,6 +682,7 @@ class _ReplaySSMGroupContext:
             LIVE_COL_IS_ZERO=live_cols is None,
             is_prefill_tail=is_prefill_tail,
             HAS_PREFILL_TAIL=is_prefill_tail is not None,
+            COMMIT_FIRST_TOKEN=self.commit_first_token,
         )
         if self.materialize_prefixes:
             _compact_replayssm_requests_kernel[(1,)](
@@ -592,12 +697,38 @@ class _ReplaySSMGroupContext:
         """Publish the canonical prefix snapshots prepared by ``postprocess``."""
         first = self.mixers[0]
         if self.materialize_tables is None:
+            num_reqs = self.num_materialize_reqs
+            if num_reqs == 0:
+                return
+            tables = self.gdp_materialize_tables
+            if tables is not None:
+                from flashinfer.mamba import gdp_replayssm_materialize_projected_grouped
+
+                state, key = first.kv_cache[1], first.replayssm_cache[0]
+                gdp_replayssm_materialize_projected_grouped(
+                    tables.pointers,
+                    tables.slot_strides,
+                    self.src_slots[:, :num_reqs],
+                    self.dst_slots[:, :num_reqs],
+                    self.plan_ring_start[:num_reqs],
+                    self.plan_flush_count[:num_reqs],
+                    self.active_request_indices[:num_reqs],
+                    num_heads=state.size(1),
+                    num_householder=key.size(3),
+                    ring_buffer_len=self.ring_buffer_len,
+                    state_pool_size=state.size(0),
+                    history_pool_size=key.size(0),
+                    history_slot_indices=self.history_slots,
+                    dependency_inputs=tables.dependency_inputs,
+                    dependency_outputs=tables.dependency_outputs,
+                )
+                return
             for i, mixer in enumerate(self.mixers):
                 mixer.materialize_replayssm(
-                    self.src_slots[i],
-                    self.dst_slots[i],
-                    self.plan_ring_start,
-                    self.plan_flush_count,
+                    self.src_slots[i, :num_reqs],
+                    self.dst_slots[i, :num_reqs],
+                    self.plan_ring_start[:num_reqs],
+                    self.plan_flush_count[:num_reqs],
                 )
             return
         mamba_config = first.mamba_config
@@ -636,6 +767,36 @@ class ReplaySSMModelContext:
     """ReplaySSM lifecycle split by physical cache-slot namespace."""
 
     groups: list[_ReplaySSMGroupContext]
+    history_owners: dict[str, int] = field(default_factory=dict)
+    free_history_slots: list[int] | None = None
+
+    def assign_history_slots(
+        self, req_ids: list[str], live_req_ids: set[str]
+    ) -> torch.Tensor | None:
+        """V1 stable request ownership survives batch reordering and pauses.
+
+        The caller removes finished/preempted owners from live_req_ids. Cached
+        prefixes only retain canonical state and never keep these allocations.
+        V2 directly uses its persistent request indices instead of this map.
+        """
+        groups = [g for g in self.groups if g.history_slots is not None]
+        if not groups:
+            return None
+        capacity = min(g.mixers[0].replayssm_cache[0].size(0) for g in groups)
+        if self.free_history_slots is None:
+            self.free_history_slots = list(range(capacity - 1, -1, -1))
+        for req_id in self.history_owners.keys() - live_req_ids:
+            self.free_history_slots.append(self.history_owners.pop(req_id))
+        for req_id in req_ids:
+            if req_id not in self.history_owners:
+                if not self.free_history_slots:
+                    raise RuntimeError("ReplaySSM live request history pool exhausted")
+                self.history_owners[req_id] = self.free_history_slots.pop()
+        return async_tensor_h2d(
+            [self.history_owners[req_id] for req_id in req_ids],
+            dtype=torch.int32,
+            device=groups[0].ring_start.device,
+        )
 
     @classmethod
     def create(

@@ -200,9 +200,11 @@ class CacheConfig:
     prompt tail. Off by default; only takes effect with `mamba_cache_mode`
     "align", EAGLE on the Mamba group, and a prefix match unit smaller than the
     Mamba block size."""
-    replayssm_buffer_len: int = Field(default=16, gt=0)
+    replayssm_buffer_len: int = Field(default=16, ge=0)
     """ReplaySSM logical history length B for Mamba2. Triton uses B physical
     rows and FlashInfer uses B+T, where T is the target verification length.
+    GDP replay also supports B=0 or B=1: checkpoint every
+    verification step, retaining only its accepted inputs for rollback.
     Kimi-K3 speculative decode does not use B. Default 16."""
     use_replayssm: bool = False
     """Use the ReplaySSM Mamba2 decode kernel: cache recent SSM inputs and skip

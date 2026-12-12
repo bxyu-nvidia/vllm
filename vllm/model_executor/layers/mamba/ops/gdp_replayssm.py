@@ -9,6 +9,72 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 
 @triton.jit
+def _pack_projected_prefill_kernel(
+    X,
+    VALUES,
+    K,
+    Q,
+    TOKENS,
+    STRIDE: tl.constexpr,
+    H: tl.constexpr,
+    N: tl.constexpr,
+    D: tl.constexpr,
+    V: tl.constexpr,
+    MBLOCK: tl.constexpr = 32,
+    BD: tl.constexpr = 128,
+):
+    # Keep the existing L2 normalizer's FP32 reduction and BF16 rounding.
+    # Int64 addressing also covers prompts whose row offsets exceed 2 GiB.
+    row = tl.program_id(0).to(tl.int64) * MBLOCK + tl.arange(0, MBLOCK)[:, None]
+    col = tl.arange(0, BD)[None, :]
+    rows = (2 * N + 1) * H
+    token = row // rows
+    head = row % rows
+    is_value = head < N * H
+    kh = head - N * H
+    offset = tl.where(is_value, head * V, N * H * V + kh * D)
+    valid = token < TOKENS
+    mask = valid & (col < tl.where(is_value, V, D))
+    xs = tl.load(X + token * STRIDE + offset + col, mask, other=0.0).to(tl.float32)
+    square = tl.broadcast_to(xs * xs, [MBLOCK, BD])
+    square_sum = tl.sum(tl.where(valid, square, 0), 1)[:, None]
+    normalized = xs * tl.rsqrt(square_sum + 1e-6)
+    tl.store(VALUES + (token * N * H + head) * V + col, xs, mask & is_value)
+    tl.store(
+        K + (token * N * H + kh) * D + col, normalized, mask & ~is_value & (kh < N * H)
+    )
+    tl.store(
+        Q + (token * H + kh - N * H) * D + col,
+        normalized,
+        mask & ~is_value & (kh >= N * H),
+    )
+
+
+def gdp_replayssm_prefill_inputs(
+    mixed: torch.Tensor, num_heads: int, num_householder: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack V and normalize K/Q without temporary contiguous K/Q copies.
+
+    The BF16 K128/V64 geometry uses the same arithmetic and row layout as
+    l2norm_fwd_kernel2. The caller retains the original path for other
+    geometries or USE_DEFAULT_FLA_NORM. Only ReplaySSM prefill uses this helper.
+    """
+    assert mixed.dtype == torch.bfloat16 and mixed.ndim == 2
+    assert mixed.stride(1) == 1 and mixed.is_cuda
+    assert num_heads > 0 and 1 <= num_householder <= 4
+    t, h, n = mixed.shape[0], num_heads, num_householder
+    assert mixed.shape[1] == n * h * 64 + (n + 1) * h * 128
+    values = torch.empty((t, n, h, 64), device=mixed.device, dtype=mixed.dtype)
+    keys = torch.empty((t, n, h, 128), device=mixed.device, dtype=mixed.dtype)
+    queries = torch.empty((t, h, 128), device=mixed.device, dtype=mixed.dtype)
+    if t:
+        _pack_projected_prefill_kernel[(triton.cdiv(t * (2 * n + 1) * h, 32),)](
+            mixed, values, keys, queries, t, mixed.stride(0), h, n, 128, 64
+        )
+    return values, keys, queries
+
+
+@triton.jit
 def _delta(state, key, value, beta):
     key *= tl.rsqrt(tl.sum(key * key, 0) + 1e-6)
     error = value - tl.sum(state * key[None, :], 1)
@@ -256,8 +322,41 @@ def gdp_replayssm_decode(
     query_start_loc: torch.Tensor,
     output: torch.Tensor,
     logical_window: int,
+    history_slot_indices: torch.Tensor | None = None,
+    commit_first_token: bool = False,
 ) -> None:
     """Verify ragged windows without publishing rejected state or mutating cursors."""
+    if state.is_cuda and state.shape[-2:] == (64, 128) and q.dtype == torch.bfloat16:
+        from flashinfer.mamba import checkpointing_gdp_projected
+
+        checkpointing_gdp_projected(
+            state,
+            rings,
+            ring_start,
+            num_committed,
+            q.unsqueeze(0),
+            k.unsqueeze(0),
+            v.unsqueeze(0),
+            a.unsqueeze(0),
+            b.reshape(1, q.size(0), rings[0].size(3), state.size(1)),
+            A_log,
+            dt_bias,
+            slots,
+            output.unsqueeze(0),
+            logical_window=logical_window,
+            max_query_len=rings[0].size(2) - logical_window,
+            cu_seqlens=query_start_loc,
+            history_slot_indices=history_slot_indices,
+            pad_slot_id=NULL_BLOCK_ID,
+            commit_first_token=commit_first_token,
+        )
+        return
+    if commit_first_token:
+        raise ValueError("First-token commit requires native projected GDP replay")
+    if rings[1].dtype != rings[0].dtype:
+        raise ValueError("Correction history requires native projected GDP replay")
+    if history_slot_indices is not None:
+        raise ValueError("Pooled GDP replay requires the native K128/V64 BF16 backend")
     layout = _layout(state, rings)
     _decode[(slots.numel(), layout["H"], triton.cdiv(layout["VD"], 16))](
         state,
@@ -288,8 +387,31 @@ def gdp_replayssm_materialize(
     dst_slots: torch.Tensor,
     ring_start: torch.Tensor,
     flush_count: torch.Tensor,
+    history_slot_indices: torch.Tensor | None = None,
 ) -> None:
     """Materialize an accepted prefix; negative counts and null slots are no-ops."""
+    if (
+        state.is_cuda
+        and state.shape[-2:] == (64, 128)
+        and rings[0].dtype == torch.bfloat16
+    ):
+        from flashinfer.mamba import gdp_replayssm_materialize_projected
+
+        gdp_replayssm_materialize_projected(
+            state,
+            rings,
+            src_slots,
+            dst_slots,
+            ring_start,
+            flush_count,
+            history_slot_indices=history_slot_indices,
+            pad_slot_id=NULL_BLOCK_ID,
+        )
+        return
+    if rings[1].dtype != rings[0].dtype:
+        raise ValueError("Correction history requires native projected GDP replay")
+    if history_slot_indices is not None:
+        raise ValueError("Pooled GDP replay requires the native K128/V64 BF16 backend")
     layout = _layout(state, rings)
     _materialize[(flush_count.numel(), layout["H"], triton.cdiv(layout["VD"], 16))](
         state,

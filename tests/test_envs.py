@@ -42,6 +42,27 @@ def test_nixl_side_channel_host_is_not_compile_factor(
     assert "VLLM_NIXL_SIDE_CHANNEL_HOST" not in envs.compile_factors()
 
 
+def test_mooncake_owner_relocation_preserves_compilation_cache(monkeypatch):
+    monkeypatch.setenv("MOONCAKE_PREFERRED_SEGMENT", "10.0.0.1:50053")
+    before = envs.compile_factors()
+    monkeypatch.setenv("MOONCAKE_PREFERRED_SEGMENT", "10.0.0.2:50053")
+    assert envs.MOONCAKE_PREFERRED_SEGMENT == "10.0.0.2:50053"
+    assert "MOONCAKE_PREFERRED_SEGMENT" not in envs.compile_factors()
+    assert envs.compile_factors() == before
+
+
+def test_engine_readiness_timeout_does_not_invalidate_compilation(monkeypatch):
+    monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", "1800")
+    before = envs.compile_factors()
+    monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", "3600")
+    assert envs.compile_factors() == before
+    # Model execution toggles must still invalidate the compilation cache.
+    monkeypatch.setenv("VLLM_GDP_REPLAY_HIDDEN_INPUTS", "1")
+    assert envs.compile_factors()["VLLM_GDP_REPLAY_HIDDEN_INPUTS"] is True
+    monkeypatch.setenv("VLLM_GDP_REPLAY_HIDDEN_INPUTS", "0")
+    assert envs.compile_factors()["VLLM_GDP_REPLAY_HIDDEN_INPUTS"] is False
+
+
 def test_api_key_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("VLLM_API_KEY", "sk-super-secret")
 

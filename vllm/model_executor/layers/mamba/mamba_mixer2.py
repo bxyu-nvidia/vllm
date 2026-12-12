@@ -1172,10 +1172,17 @@ def share_replayssm_ring_trackers(
             replayssm_mixers[layer_name] = layer
 
     layer_to_group: dict[str, int] = {}
+    live_pool_layers: set[str] = set()
     if kv_cache_groups:
         for group_idx, group in enumerate(kv_cache_groups):
             for layer_name in group.layer_names:
                 layer_to_group[layer_name] = group_idx
+                # The GDP live pool is declared by the canonical cache spec.
+                spec = group.kv_cache_spec
+                if hasattr(spec, "kv_cache_specs"):
+                    spec = spec.kv_cache_specs[layer_name]
+                if getattr(spec, "replayssm_pool_size", 0):
+                    live_pool_layers.add(layer_name)
 
     groups_by_namespace: dict[int | str, list[str]] = {}
     for layer_name in ordered_layer_names:
@@ -1197,10 +1204,16 @@ def share_replayssm_ring_trackers(
 
         ring_start = torch.zeros(num_blocks, dtype=torch.int32, device=device)
         prev_num_accepted = torch.zeros_like(ring_start)
+        history_slots = (
+            torch.full_like(ring_start, -1)
+            if group_layer_names[0] in live_pool_layers
+            else None
+        )
         for layer_name in group_layer_names:
             mixer = replayssm_mixers[layer_name]
             mixer._replayssm_ring_start = ring_start
             mixer._replayssm_prev_num_accepted = prev_num_accepted
+            mixer._replayssm_history_slots = history_slots
 
 
 @eager_break_during_capture

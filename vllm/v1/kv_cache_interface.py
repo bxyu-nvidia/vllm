@@ -1037,6 +1037,9 @@ class MambaSpec(KVCacheSpec):
     dtypes: tuple[torch.dtype, ...]
     replayssm_shapes: tuple[tuple[int, ...], ...] = ()
     replayssm_dtypes: tuple[torch.dtype, ...] = ()
+    # Zero retains physical-block history. A positive capacity reserves one
+    # independent history slot per live request, not per cached checkpoint.
+    replayssm_pool_size: int = 0
     page_size_padded: int | None = None
     mamba_type: MambaAttentionBackendEnum = MambaAttentionBackendEnum.MAMBA2
     mamba_cache_mode: str = "none"
@@ -1106,6 +1109,7 @@ class MambaSpec(KVCacheSpec):
             and spec.page_size_bytes == self.page_size_bytes
             and spec.replayssm_shapes == self.replayssm_shapes
             and spec.replayssm_dtypes == self.replayssm_dtypes
+            and spec.replayssm_pool_size == self.replayssm_pool_size
             and spec.tp_replicated == self.tp_replicated
             for spec in kv_cache_specs.values()
         )

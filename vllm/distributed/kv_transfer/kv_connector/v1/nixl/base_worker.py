@@ -1918,6 +1918,14 @@ class NixlBaseConnectorWorker:
             "Remote KV cache base addresses must not be empty."
         )
         assert self._conv_decomp is not None
+        if tp_ratio != 1 and any(
+            isinstance(spec, MambaSpec) and len(spec.shapes) > 2
+            for spec in getattr(self, "_layer_specs", {}).values()
+        ):
+            raise NotImplementedError(
+                "Hidden-input GDP replay currently requires equal P/D "
+                "tensor parallel sizes"
+            )
         effective_ratio = max(tp_ratio, 1)
         # Mamba conv state is always TP-sharded, even when attention KV
         # is replicated (num_kv_heads < tp_size).

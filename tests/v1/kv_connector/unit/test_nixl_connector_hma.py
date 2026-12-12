@@ -11,8 +11,6 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import pytest
 import torch
-
-from tests.v1.attention.utils import MockMambaBuilder
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
@@ -33,6 +31,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MLAAttentionSpec,
 )
+
+from tests.v1.attention.utils import MockMambaBuilder
 
 from .utils import (
     create_request,
@@ -2502,3 +2502,63 @@ def test_gdp_transfer_preserves_householder_head_shards(
         local_tp=1,
     )
     assert reverse.remote_conv_offsets(0, -tp_ratio) == split.local_conv_offsets
+
+
+@pytest.mark.cpu_test
+def test_hidden_gdp_descriptors_transfer_canonical_context(monkeypatch):
+    """Equal-TP NIXL descriptors cover the context following the FP32 state."""
+    import numpy as np
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        derive_mamba_conv_split,
+    )
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+    heads, householders, hidden = 40, 3, 5632
+    channels = heads * (householders * 192 + 128)
+    spec = MambaSpec(
+        block_size=128,
+        shapes=((channels, 10), (heads, 64, 128), (3, hidden)),
+        dtypes=(torch.bfloat16, torch.float32, torch.bfloat16),
+        mamba_type=MambaAttentionBackendEnum.GDP,
+    )
+    split = derive_mamba_conv_split(spec, local_tp=1)
+    assert split.ssm_sizes == (channels * 10 * 2, heads * 64 * 128 * 4 + 3 * hidden * 2)
+    worker = object.__new__(NixlConnectorWorker)
+    worker._conv_decomp = split
+    worker._mamba_ssm_size = split.ssm_sizes
+    worker._logical_num_blocks = 2
+    worker._physical_blocks_per_logical_kv_block = 1
+    worker.device_id = 0
+    page_size = sum(split.ssm_sizes) + 128
+    worker.block_stride_per_layer = [page_size]
+    worker._ssm_region_indices = [0]
+    worker._ple_region_index = None
+    worker.tp_rank = 0
+    worker._layer_specs = {"gdp": spec}
+    remote = SimpleNamespace(
+        kv_caches_base_addr=[20000],
+        ssm_sizes=split.ssm_sizes,
+        num_blocks=2,
+        device_id=0,
+        block_strides=[page_size],
+    )
+    info = SimpleNamespace(remote_physical_blocks_per_logical=1)
+    local = worker._build_mamba_local([10000])
+    distant = worker._build_mamba_remote(remote, 1, info)
+    np.testing.assert_array_equal(local[:, 1], distant[:, 1])
+    source = np.arange(2 * page_size, dtype=np.uint8)
+    target = np.zeros_like(source)
+    for dst, src in zip(local, distant):
+        d, length, _ = map(int, dst)
+        s, _, _ = map(int, src)
+        target[d - 10000 : d - 10000 + length] = source[s - 20000 : s - 20000 + length]
+    for block in range(2):
+        begin = block * page_size
+        np.testing.assert_array_equal(
+            target[begin : begin + sum(split.ssm_sizes)],
+            source[begin : begin + sum(split.ssm_sizes)],
+        )
+    with pytest.raises(NotImplementedError, match="equal P/D"):
+        worker._build_mamba_remote(remote, 2, info)

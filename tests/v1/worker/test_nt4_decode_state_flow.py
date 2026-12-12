@@ -242,6 +242,8 @@ def _mixer(width=WIDTH):
         num_spec=width - 1,
         activation="silu",
         replayssm_kind="gdp",
+        use_hidden_replayssm=False,
+        replayssm_commit_first_token=False,
         conv1d=SimpleNamespace(weight=torch.randn(CHANNELS, 1, 4) * 0.2),
         kv_cache=(conv, state),
         replayssm_cache=rings,

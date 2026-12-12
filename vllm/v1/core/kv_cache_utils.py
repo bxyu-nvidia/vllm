@@ -1518,12 +1518,16 @@ def get_replayssm_ring_layout(
     for group in kv_cache_groups:
         group_bytes = 0
         has_replayssm = False
+        has_live_pool = False
         for layer_name in group.layer_names:
             spec = _get_per_layer_spec(group, layer_name)
             if not isinstance(spec, MambaSpec) or not spec.replayssm_shapes:
                 continue
             assert layer_name not in offsets
             has_replayssm = True
+            if spec.replayssm_pool_size:
+                has_live_pool = True
+                continue
             state_offsets = []
             for shape, dtype in zip(
                 spec.replayssm_shapes, spec.replayssm_dtypes, strict=True
@@ -1536,8 +1540,26 @@ def get_replayssm_ring_layout(
             offsets[layer_name] = tuple(state_offsets)
         ring_bytes = max(ring_bytes, group_bytes)
         if has_replayssm:
-            tracker_bytes += 2 * get_dtype_size(torch.int32)
+            tracker_bytes += (2 + int(has_live_pool)) * get_dtype_size(torch.int32)
     return round_up(ring_bytes, alignment), offsets, tracker_bytes
+
+
+def get_replayssm_fixed_bytes(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
+    """Live history is simultaneously resident for every GDP layer/group."""
+    total = 0
+    for group in kv_cache_groups:
+        if group.host_resident:
+            continue
+        for name in group.layer_names:
+            spec = _get_per_layer_spec(group, name)
+            if isinstance(spec, MambaSpec) and spec.replayssm_pool_size:
+                total += spec.replayssm_pool_size * sum(
+                    math.prod(shape) * get_dtype_size(dtype)
+                    for shape, dtype in zip(
+                        spec.replayssm_shapes, spec.replayssm_dtypes, strict=True
+                    )
+                )
+    return total
 
 
 def _get_replayssm_bytes_per_block(
@@ -1626,7 +1648,17 @@ def get_kv_cache_config_from_groups(
         main_bytes_per_block if layout.is_block_outermost else None
     )
 
-    num_blocks = available_memory // bytes_per_block
+    history_bytes = get_replayssm_fixed_bytes(kv_cache_groups)
+    # Graph-memory profiling uses a zero budget with an explicit small block
+    # pool. Honor that override while retaining the real-budget validation.
+    if (
+        available_memory < history_bytes
+        and vllm_config.cache_config.num_gpu_blocks_override is None
+    ):
+        raise ValueError(
+            "Insufficient cache budget for the ReplaySSM live history pool"
+        )
+    num_blocks = (available_memory - history_bytes) // bytes_per_block
     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
     size = main_bytes_per_block * num_blocks
 
@@ -2365,7 +2397,7 @@ def _max_memory_usage_bytes_from_groups(
                 spec.page_size_bytes,
             )
 
-    return bytes_per_block * total_blocks
+    return get_replayssm_fixed_bytes(kv_cache_groups) + bytes_per_block * total_blocks
 
 
 def _estimate_max_model_len_from_groups(
@@ -2623,7 +2655,9 @@ def get_kv_cache_configs(
                 avail_mem // bytes_per_block,
                 override,
             )
-            adjusted_memory.append(override * bytes_per_block)
+            adjusted_memory.append(
+                get_replayssm_fixed_bytes(groups) + override * bytes_per_block
+            )
         available_memory = adjusted_memory
 
     # Reserve the null block BlockPool permanently holds back, so auto-fit and
@@ -2676,7 +2710,8 @@ def get_kv_cache_configs(
         kv_cache_configs[i] = get_kv_cache_config_from_groups(
             vllm_config,
             groups,
-            min_num_blocks * _pool_bytes_per_block(vllm_config, groups),
+            get_replayssm_fixed_bytes(groups)
+            + min_num_blocks * _pool_bytes_per_block(vllm_config, groups),
         )
 
     for kv_cache_config in kv_cache_configs:
