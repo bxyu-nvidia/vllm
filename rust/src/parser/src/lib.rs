@@ -3,6 +3,7 @@
 
 //! Streaming parsers for chat completions.
 
+mod nemotron4;
 pub mod output_grammar;
 pub mod reasoning;
 pub(crate) mod schema;

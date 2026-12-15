@@ -88,6 +88,7 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
     # Will be disabled if speculative decoding is used
     supports_update_block_table: bool = True
     needs_causal_conv1d_metadata: bool = True
+    needs_replayssm_ssu_scratch: bool = True
 
     def __init__(
         self,
@@ -160,19 +161,20 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                 device=device,
             )
         elif self.use_flashinfer_replayssm:
-            from flashinfer.mamba.checkpointing_ssu import (
-                allocate_checkpointing_ssu_scratch,
-            )
+            if self.needs_replayssm_ssu_scratch:
+                from flashinfer.mamba.checkpointing_ssu import (
+                    allocate_checkpointing_ssu_scratch,
+                )
 
-            nheads = kv_cache_spec.replayssm_shapes[0][0]
-            self.decode_replayssm_scratch = allocate_checkpointing_ssu_scratch(
-                batch_size=scheduler_config.max_num_seqs,
-                num_heads=nheads,
-                num_predicted_tokens=1 + self.num_spec_tokens,
-                max_window=self.replayssm_buffer_len,
-                dtype=vllm_config.model_config.dtype,
-                device=device,
-            )
+                nheads = kv_cache_spec.replayssm_shapes[0][0]
+                self.decode_replayssm_scratch = allocate_checkpointing_ssu_scratch(
+                    batch_size=scheduler_config.max_num_seqs,
+                    num_heads=nheads,
+                    num_predicted_tokens=1 + self.num_spec_tokens,
+                    max_window=self.replayssm_buffer_len,
+                    dtype=vllm_config.model_config.dtype,
+                    device=device,
+                )
             # Full CUDA graphs retain capture-time tensor addresses. Keep the
             # contiguous first-column view used by FlashInfer in a persistent
             # buffer and refresh its contents before each replay.
@@ -603,7 +605,11 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                 device=common_attn_metadata.query_start_loc.device,
             )
 
-        if self.use_flashinfer_replayssm and num_decodes > 0:
+        if (
+            self.use_flashinfer_replayssm
+            and self.needs_replayssm_ssu_scratch
+            and num_decodes > 0
+        ):
             assert self.decode_replayssm_scratch is not None
             cb_scaled, cumAdt_vec, cb_old = self.decode_replayssm_scratch
             replayssm_scratch = (
@@ -702,13 +708,13 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                 if self.decode_bc_pre_scratch is not None:
                     bc_pre_scratch = self.decode_bc_pre_scratch[:padded_bs]
             elif self.use_flashinfer_replayssm:
-                assert self.decode_replayssm_scratch is not None
-                cb_scaled, cumAdt_vec, cb_old = self.decode_replayssm_scratch
-                replayssm_scratch = (
-                    cb_scaled[:padded_bs],
-                    cumAdt_vec[:padded_bs],
-                    cb_old[:padded_bs],
-                )
+                if self.decode_replayssm_scratch is not None:
+                    cb_scaled, cumAdt_vec, cb_old = self.decode_replayssm_scratch
+                    replayssm_scratch = (
+                        cb_scaled[:padded_bs],
+                        cumAdt_vec[:padded_bs],
+                        cb_old[:padded_bs],
+                    )
                 assert self.decode_replayssm_state_indices_d is not None
                 self.decode_replayssm_state_indices_d[:padded_bs].copy_(
                     state_indices_tensor_d[:, 0], non_blocking=True

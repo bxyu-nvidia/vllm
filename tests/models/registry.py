@@ -437,6 +437,9 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         },
     ),
     "NemotronForCausalLM": _HfExamplesInfo("nvidia/Minitron-8B-Base"),
+    "Nemotron4ForCausalLM": _HfExamplesInfo(
+        "nvidia/Nemotron-4", is_available_online=False
+    ),
     "NemotronHForCausalLM": _HfExamplesInfo(
         "nvidia/Nemotron-H-8B-Base-8K", trust_remote_code=True
     ),
@@ -1183,6 +1186,9 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "nvidia/Llama-3.1-Nemotron-Nano-VL-8B-V1",
         trust_remote_code=True,
     ),
+    "Nemotron4ForConditionalGeneration": _HfExamplesInfo(
+        "nvidia/Nemotron-4", is_available_online=False
+    ),
     "NemotronH_Nano_VL_V2": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16",
         max_model_len=4096,
@@ -1781,6 +1787,9 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         "MiniMaxAI/MiniMax-M3",
         trust_remote_code=True,
         is_available_online=False,
+    ),
+    "Nemotron4MTPModel": _HfExamplesInfo(
+        "nvidia/Nemotron-4", is_available_online=False
     ),
     "NemotronHMTPModel": _HfExamplesInfo(
         "nvidia/Nemotron-Super-Placeholder",

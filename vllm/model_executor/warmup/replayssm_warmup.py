@@ -70,12 +70,14 @@ def _replayssm_autotune_kwargs(
 def _temporary_replayssm_autotune_state(
     runner: "GPUModelRunner", max_num_reqs: int
 ) -> Iterator[None]:
-    from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+    from vllm.model_executor.layers.mamba.abstract import MambaBase
 
     reset_tensors: list[torch.Tensor] = []
     reset_trackers: dict[int, torch.Tensor] = {}
     for module in runner.get_model().modules():
-        if not isinstance(module, MambaMixer2) or not module.use_replayssm:
+        if not isinstance(module, MambaBase) or not getattr(
+            module, "use_replayssm", False
+        ):
             continue
         assert module.replayssm_buffer_len is not None
         ring_start = module._replayssm_ring_start

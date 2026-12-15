@@ -43,6 +43,8 @@ class MoEActivation(Enum):
     GELU_NO_MUL = "gelu_no_mul"
     GELU_TANH_NO_MUL = "gelu_tanh_no_mul"
     RELU2_NO_MUL = "relu2_no_mul"
+    # NT4 also applies router weights before the down projection's quantization.
+    RELU2_CLAMP_NO_MUL = "relu2_clamp_no_mul"
 
     @property
     def is_gated(self) -> bool:

@@ -1316,6 +1316,9 @@ class FusedMoEConfig:
     swiglu_alpha: float | None = None
     swiglu_beta: float | None = None
 
+    # NT4's soft tanh clamp; None disables the clamp, retaining pre-down weighting.
+    activation_clamp_value: float | None = None
+
     # SituGLU parameters used by Kimi sit(u/v2) activations.
     activation_situ_beta: float | None = None
     activation_situ_linear_beta: float | None = None

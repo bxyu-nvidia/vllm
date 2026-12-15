@@ -769,6 +769,7 @@ class CompilationConfig:
         "vllm::unified_attention_with_output",
         "vllm::unified_mla_attention_with_output",
         "vllm::mamba_mixer2",
+        "vllm::nemotron4_gdp",
         "vllm::mamba_mixer",
         "vllm::short_conv",
         # Qwen4Exp's AMD backend still uses these splitting ops.
@@ -782,6 +783,7 @@ class CompilationConfig:
         "vllm::gdn_attention_core_xpu",
         "vllm::olmo_hybrid_gdn_full_forward",
         "vllm::sparse_attn_indexer",
+        "vllm::sdsa_indexer",
         "vllm::rocm_aiter_sparse_attn_indexer",
         "vllm::deepseek_v4_attention",
         "vllm::hpc_rope_norm_forward",

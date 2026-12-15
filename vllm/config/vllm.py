@@ -3397,6 +3397,17 @@ class VllmConfig:
             self.cache_config.use_kda_recoverssm = False
             return self
 
+        is_gdp_model = self.model_config is not None and (
+            self.model_config.hf_text_config.model_type == "nemotron4_text"
+        )
+        if is_gdp_model:
+            if self.mamba_config.backend != MambaBackendEnum.FLASHINFER:
+                raise ValueError("GDP ReplaySSM requires --mamba-backend flashinfer")
+            if self.mamba_config.enable_stochastic_rounding:
+                raise ValueError("GDP ReplaySSM requires deterministic FP32 state")
+            if self.cache_config.mamba_ssm_cache_dtype not in ("auto", "float32"):
+                raise ValueError("GDP ReplaySSM requires FP32 SSM state")
+
         kda_architectures = (
             "KimiLinearForCausalLM",
             "KimiK3ForConditionalGeneration",

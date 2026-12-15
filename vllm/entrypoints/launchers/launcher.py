@@ -358,6 +358,17 @@ def create_server_unix_socket(path: str) -> socket.socket:
 
 def validate_api_server_args(args):
     valid_tool_parses = ToolParserManager.list_registered()
+    # These output parsers live in Rust. Keep Python serving validation strict.
+    if envs.VLLM_USE_RUST_FRONTEND:
+        valid_tool_parses = [*valid_tool_parses, "nemotron4_tool"]
+    elif (
+        args.tool_call_parser == "nemotron4_tool"
+        or args.structured_outputs_config.reasoning_parser == "nemotron4"
+    ) and not (
+        getattr(args, "tool_parser_plugin", None)
+        or getattr(args, "reasoning_parser_plugin", None)
+    ):
+        raise ValueError("Nemotron4 output parsers require VLLM_USE_RUST_FRONTEND=1")
     if args.enable_auto_tool_choice and args.tool_call_parser not in valid_tool_parses:
         raise KeyError(
             f"invalid tool call parser: {args.tool_call_parser} "

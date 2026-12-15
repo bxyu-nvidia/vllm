@@ -13,6 +13,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByTy
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.gdp_attn import GDPAttentionMetadataBuilder
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadataBuilder
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
@@ -57,6 +58,7 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             (
                 Mamba2AttentionMetadataBuilder,
                 GDNAttentionMetadataBuilder,
+                GDPAttentionMetadataBuilder,
                 ShortConvAttentionMetadataBuilder,
                 PleShortConvAttentionMetadataBuilder,
             ),

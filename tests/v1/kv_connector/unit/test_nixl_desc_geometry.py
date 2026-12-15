@@ -529,7 +529,9 @@ def test_registration_ignores_a_sub_block_padding_tail(page_covers_view):
     assert _descriptor_geometry(padded) == _descriptor_geometry(unpadded)
 
 
-def _make_mla_hybrid_worker(local_block_size, kernel_block_size, num_logical_blocks):
+def _make_mla_hybrid_worker(
+    local_block_size, kernel_block_size, num_logical_blocks, *, attention_page_ratio=1
+):
     """Build a real pull worker with a hybrid MLA + 2xKDA HMA layout."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
         base_worker as bw,
@@ -626,10 +628,14 @@ def _make_mla_hybrid_worker(local_block_size, kernel_block_size, num_logical_blo
         worker.register_kv_caches(
             {
                 "kda_a.0": tensors[0],
-                "mla.0": tensors[0],
+                "mla.0": tensors[0].view(
+                    -1, tensors[0].shape[1] * attention_page_ratio
+                ),
                 "kda_b.0": tensors[0],
                 "kda_a.1": tensors[1],
-                "mla.1": tensors[1],
+                "mla.1": tensors[1].view(
+                    -1, tensors[1].shape[1] * attention_page_ratio
+                ),
                 "kda_b.1": tensors[1],
             }
         )
@@ -1568,3 +1574,24 @@ def test_ring_scratch_without_mamba_registers_and_addresses_its_own_regions():
     )
     # Paged block 1 in both regions; ring block 0 only in its scratch region.
     assert sorted(desc_ids.tolist()) == sorted([0 * 2 + 1, 1 * 2 + 1, 1 * 2 + 0])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("attention_page_ratio", [2, 4])
+def test_hybrid_mqa_kernel_rows_can_span_transfer_pages(attention_page_ratio):
+    """SDSA's separate indexer/core groups need different kernel-row strides.
+
+    Canonical page bytes and transfer IDs stay identical: contiguous MQA rows
+    may contain several of the shared HMA transfer pages.
+    """
+    baseline = _make_mla_hybrid_worker(512, 64, 4)
+    worker = _make_mla_hybrid_worker(
+        512, 64, 4, attention_page_ratio=attention_page_ratio
+    )
+    assert worker.region_num_blocks == baseline.region_num_blocks
+    assert worker.block_stride_per_layer == baseline.block_stride_per_layer
+    assert worker.block_len_per_layer == baseline.block_len_per_layer
+    for region, count in enumerate(worker.region_num_blocks):
+        extent = (count - 1) * worker.block_stride_per_layer[region]
+        extent += worker.block_len_per_layer[region]
+        assert extent <= worker._test_tensors[region].nbytes

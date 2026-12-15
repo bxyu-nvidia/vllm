@@ -547,3 +547,25 @@ def test_lora_target_modules_default_none(serve_parser):
     """Test that lora-target-modules defaults to None."""
     args = serve_parser.parse_args(args=[])
     assert args.lora_target_modules is None
+
+
+@pytest.mark.parametrize("rust_frontend", [False, True])
+def test_nemotron4_output_parsers_require_rust_frontend(monkeypatch, rust_frontend):
+    from types import SimpleNamespace
+
+    from vllm.entrypoints.launchers.launcher import validate_api_server_args
+
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1" if rust_frontend else "0")
+    args = SimpleNamespace(
+        enable_auto_tool_choice=True,
+        tool_call_parser="nemotron4_tool",
+        structured_outputs_config=SimpleNamespace(reasoning_parser="nemotron4"),
+    )
+    if rust_frontend:
+        validate_api_server_args(args)
+        args.tool_call_parser = "misspelled_parser"
+        with pytest.raises(KeyError, match="invalid tool call parser"):
+            validate_api_server_args(args)
+    else:
+        with pytest.raises(ValueError, match="RUST_FRONTEND"):
+            validate_api_server_args(args)

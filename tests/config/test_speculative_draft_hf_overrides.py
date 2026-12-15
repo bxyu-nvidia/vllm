@@ -12,6 +12,7 @@ when the target itself is shrunk — which is what kept spec-decode archs like
 """
 
 import functools
+from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -288,3 +289,49 @@ def test_glm5_next_mtp_override_promotes_index_share():
     assert draft_config.architectures == ["Glm5NextMTPModel"]
     assert draft_config.n_predict == 1
     assert draft_config.index_share_for_mtp_iteration is True
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("repeated", [False, True])
+@pytest.mark.parametrize("checkpoint_depth", [2, 3])
+@pytest.mark.parametrize("draft_length", [1, 2, 3, 5, 6])
+def test_nemotron4_repeated_mtp_accepts_arbitrary_draft_lengths(
+    repeated, checkpoint_depth, draft_length
+):
+    """A shared MTP layer can draft arbitrary K without changing checkpoint depths."""
+    hf_config = SpeculativeConfig.hf_config_override(
+        _make_hf_config(
+            model_type="nemotron4_text",
+            num_nextn_predict_layers=checkpoint_depth,
+            mtp_use_repeated_layer=repeated,
+        )
+    )
+    draft = MagicMock(
+        model="draft",
+        hf_config=hf_config,
+        architectures=hf_config.architectures,
+        max_model_len=128,
+    )
+    target = MagicMock(
+        model="target", max_model_len=128, quantization=None, hf_overrides={}
+    )
+    target.using_transformers_backend.return_value = False
+    error = (
+        draft_length > checkpoint_depth
+        and draft_length % checkpoint_depth != 0
+        and not repeated
+    )
+    expectation = (
+        pytest.raises(ValueError, match="divisible") if error else nullcontext()
+    )
+    with patch("vllm.config.speculative.ModelConfig", return_value=draft), expectation:
+        config = SpeculativeConfig(
+            model="draft",
+            method="mtp",
+            num_speculative_tokens=draft_length,
+            target_model_config=target,
+            target_parallel_config=ParallelConfig(),
+        )
+        assert config.num_speculative_tokens == draft_length
+        assert config.draft_model_config.hf_config.n_predict == checkpoint_depth
+        assert config.use_multi_module_mtp() == (not repeated and draft_length > 1)

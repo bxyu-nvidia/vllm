@@ -474,7 +474,9 @@ def test_ipc_prefetch_preserves_weights_with_idle_and_unequal_workers(
     )
 
 
-def _moe_worker(rank, path, backend, merge_free, nvfp4=False, gated=False, refit=False):
+def _moe_worker(
+    rank, path, backend, merge_free, nvfp4=False, gated=False, refit=False, nt4=False
+):
     from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.forward_context import set_forward_context
@@ -565,6 +567,9 @@ def _moe_worker(rank, path, backend, merge_free, nvfp4=False, gated=False, refit
                     if gated
                     else MoEActivation.RELU2_NO_MUL,
                 )
+                if nt4:
+                    config.activation = MoEActivation.RELU2_CLAMP_NO_MUL
+                    config.activation_clamp_value = 0.25
                 config.moe_backend = backend
                 mapping = ExpertMapManager(
                     max_num_batched_tokens=128,
@@ -874,8 +879,16 @@ def test_incomplete_refit_poisoning_prevents_reuse(refit_manager, failure):
         pass
 
 
-@pytest.mark.parametrize("nvfp4,gated", [(False, False), (True, False), (True, True)])
-def test_moe_refit_matches_reloaded_replicated_weights(tmp_path, nvfp4, gated):
+@pytest.mark.parametrize(
+    "nvfp4,gated,nt4",
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        pytest.param(True, False, True, id="nt4"),
+    ],
+)
+def test_moe_refit_matches_reloaded_replicated_weights(tmp_path, nvfp4, gated, nt4):
     """Multiple updates refresh peer shards/scales and captured replicated outputs."""
     if not torch.cuda.is_available() or torch.accelerator.device_count() < 2:
         pytest.skip("Requires two CUDA GPUs")
@@ -890,6 +903,7 @@ def test_moe_refit_matches_reloaded_replicated_weights(tmp_path, nvfp4, gated):
             nvfp4,
             gated,
             True,
+            nt4,
         ),
         nprocs=2,
         join=True,

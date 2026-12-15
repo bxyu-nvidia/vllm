@@ -60,6 +60,7 @@ def region_pull_worker():
     worker._handshake_futures = {}
     worker._transfer_layer_group_ids = ()
     worker._bidirectional_kv_xfer_enabled = False
+    worker._transfer_pause_started = None
     worker._recving_transfers = {}
     worker._failed_remote_engines = set()
     worker._invalid_remote_engines = set()
@@ -1536,6 +1537,7 @@ def _make_fake_kv_cache_manager():
 
     manager = object.__new__(KVCacheManager)
     manager.coordinator = MagicMock()
+    manager.block_pool = MagicMock(trace=None)
     manager.kv_cache_config = MagicMock()
     manager.kv_cache_config.kv_cache_groups = (
         MagicMock(host_resident=False),
@@ -1838,6 +1840,24 @@ def test_compute_physical_blocks_per_logical(ssm_sizes, block_len, expected_rati
             (256, 256, 768),
             id="qwen35_27b_tp8",
         ),
+        pytest.param(
+            "gdp",
+            1,
+            2048,
+            5,
+            (4, 64, 128),
+            (256, 256, 512, 512, 512),
+            id="nt4_hh2_tp1_spec2",
+        ),
+        pytest.param(
+            "gdp",
+            2,
+            1024,
+            5,
+            (2, 64, 128),
+            (128, 128, 256, 256, 256),
+            id="nt4_hh2_tp2_spec2",
+        ),
         # ai21labs/AI21-Jamba2-Mini (Mamba1)
         # mamba d_inner = mamba_expand(2) * hidden_size(4096) = 8192
         # mamba_d_state=16, mamba_d_conv=4 → conv_rows=3.
@@ -1895,6 +1915,7 @@ def test_derive_mamba_conv_split(
         "mamba1": MambaAttentionBackendEnum.MAMBA1,
         "mamba2": MambaAttentionBackendEnum.MAMBA2,
         "gdn_attention": MambaAttentionBackendEnum.GDN_ATTN,
+        "gdp": MambaAttentionBackendEnum.GDP,
     }
     mamba_type_enum = _TYPE_MAP[mamba_type]
 
@@ -2423,3 +2444,61 @@ def test_sync_recved_kv_issues_one_copy_per_request(group_block_ids, expected_id
     worker.sync_recved_kv_to_device("req", meta)
 
     assert calls == [(expected_ids, expected_ids, "h2d")]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("householders", [1, 2, 4])
+@pytest.mark.parametrize("tp_ratio", [2, 4])
+def test_gdp_transfer_preserves_householder_head_shards(
+    monkeypatch, householders, tp_ratio
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        derive_mamba_conv_split,
+    )
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+    heads, value_dim, key_dim, rows = 2, 64, 128, 5
+    dims = (heads * value_dim,) * householders + (heads * key_dim,) * (householders + 1)
+    spec = MambaSpec(
+        block_size=128,
+        shapes=((sum(dims), rows), (heads, value_dim, key_dim)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDP,
+    )
+    split = derive_mamba_conv_split(spec, local_tp=tp_ratio)
+    assert split.ssm_sizes == (sum(dims) * rows * 2, heads * value_dim * key_dim * 4)
+    # Distinct raw values for every projection/head/conv column. NIXL copies bytes.
+    source = torch.arange(sum(dims) * tp_ratio * rows, dtype=torch.int32)
+    source = source.remainder(251).to(torch.uint8).repeat_interleave(2)
+    for rank in range(tp_ratio):
+        actual = torch.cat(
+            [
+                source[offset : offset + size]
+                for offset, size in split.remote_conv_offsets(rank, tp_ratio)
+            ]
+        )
+        expected = torch.cat(
+            [
+                chunk.reshape(tp_ratio, dim, rows, 2)[rank].flatten()
+                for chunk, dim in zip(
+                    source.split([d * tp_ratio * rows * 2 for d in dims]), dims
+                )
+            ]
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    # Reverse TP direction must read each complete smaller source projection.
+    reverse = derive_mamba_conv_split(
+        MambaSpec(
+            block_size=128,
+            shapes=(
+                (sum(dims) * tp_ratio, rows),
+                (heads * tp_ratio, value_dim, key_dim),
+            ),
+            dtypes=spec.dtypes,
+            mamba_type=MambaAttentionBackendEnum.GDP,
+        ),
+        local_tp=1,
+    )
+    assert reverse.remote_conv_offsets(0, -tp_ratio) == split.local_conv_offsets

@@ -393,7 +393,7 @@ class _ReplaySSMGroupContext:
     block_table: torch.Tensor
     ring_start: torch.Tensor
     num_committed: torch.Tensor
-    materialize_tables: _ReplaySSMMaterializeTables
+    materialize_tables: _ReplaySSMMaterializeTables | None
     migration_tables: _ReplaySSMMigrationTables
     src_slots: torch.Tensor
     dst_slots: torch.Tensor
@@ -427,7 +427,9 @@ class _ReplaySSMGroupContext:
             ring_start=first._replayssm_ring_start,
             num_committed=first._replayssm_prev_num_accepted,
             migration_tables=_ReplaySSMMigrationTables.create(mixers),
-            materialize_tables=_ReplaySSMMaterializeTables(
+            materialize_tables=None
+            if getattr(first, "replayssm_kind", None) == "gdp"
+            else _ReplaySSMMaterializeTables(
                 state_ptrs=_cuda_i64_ptrs([m.kv_cache[1] for m in mixers]),
                 state_slot_strides=_cuda_i64_slot_strides(
                     [m.kv_cache[1] for m in mixers]
@@ -589,6 +591,15 @@ class _ReplaySSMGroupContext:
     def materialize(self) -> None:
         """Publish the canonical prefix snapshots prepared by ``postprocess``."""
         first = self.mixers[0]
+        if self.materialize_tables is None:
+            for i, mixer in enumerate(self.mixers):
+                mixer.materialize_replayssm(
+                    self.src_slots[i],
+                    self.dst_slots[i],
+                    self.plan_ring_start,
+                    self.plan_flush_count,
+                )
+            return
         mamba_config = first.mamba_config
         rand_seed = None
         philox_rounds = 0

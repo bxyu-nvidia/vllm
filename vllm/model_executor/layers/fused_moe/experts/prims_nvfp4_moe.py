@@ -50,7 +50,7 @@ class PrimsNvFp4Experts(TrtLlmNvFp4ExpertsModular):
         resident = self._resident_weights
         if resident is not None and not self._dwdp_scales_ready:
             self.g1_scale_c.copy_(self._compute_g1_scale_c())
-            if self.gemm1_clamp_limit is not None and not self.is_situ:
+            if self.gemm1_clamp_limit is not None and not (self.is_situ or self.is_nt4):
                 assert self._gemm1_clamp_limit_unfolded is not None
                 assert self.quant_config.g1_alphas is not None
                 self.gemm1_clamp_limit.copy_(

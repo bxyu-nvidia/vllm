@@ -225,7 +225,7 @@ def test_online_nvfp4_reuses_kernel_when_weights_are_reprocessed(
         "vllm.model_executor.layers.quantization.online.nvfp4.select_nvfp4_moe_backend",
         select_backend,
     )
-    moe_config = SimpleNamespace(is_act_and_mul=is_act_and_mul)
+    moe_config = SimpleNamespace(is_act_and_mul=is_act_and_mul, activation=None)
     method = Nvfp4OnlineMoEMethod(moe=moe_config)
     select_backend.assert_called_once_with(
         config=moe_config,
@@ -718,6 +718,30 @@ def test_nvfp4_per_token_backend_contract() -> None:
     assert FlashInferCuteDSLExperts._supports_quant_scheme(*scheme)
     assert FlashInferCuteDSLExperts._supports_no_act_and_mul()
     assert not FlashInferExperts._supports_quant_scheme(*scheme)
+
+
+@pytest.mark.parametrize(
+    "field,value,error",
+    [
+        ("moe_backend", "triton", "requires flashinfer_prims or flashinfer_trtllm"),
+        ("in_dtype", torch.float16, "requires BF16"),
+        ("has_bias", True, "bias-free experts"),
+    ],
+)
+def test_nt4_online_rejects_incompatible_backend_and_math(field, value, error):
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.quantization.online.nvfp4 import (
+        Nvfp4OnlineMoEMethod,
+    )
+
+    if not current_platform.is_device_capability_family(100):
+        pytest.skip("NT4 online NVFP4 requires Blackwell")
+    config = make_dummy_moe_config(activation=MoEActivation.RELU2_CLAMP_NO_MUL)
+    config.moe_backend = "flashinfer_prims"
+    setattr(config, field, value)
+    with pytest.raises(ValueError, match=error):
+        Nvfp4OnlineMoEMethod(moe=config)
 
 
 @pytest.mark.parametrize("per_token_activation", [False, True])

@@ -108,6 +108,7 @@ def FusedMoEFactory(
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    activation_clamp_value: float | None = None,
     activation_situ_beta: float | None = None,
     activation_situ_linear_beta: float | None = None,
     e_score_correction_bias: torch.Tensor | None = None,
@@ -179,6 +180,7 @@ def FusedMoEFactory(
         scoring_func: Scoring function for routing ("softmax" or others)
         routed_scaling_factor: Scaling factor applied to topk_weights or output
         swiglu_limit: SwiGLU activation limit
+        activation_clamp_value: NT4 pre-ReLU2 tanh clamp value
         activation_situ_beta: SituGLU activation beta
         activation_situ_linear_beta: SituGLU linear beta
         e_score_correction_bias: Expert score correction bias tensor
@@ -370,6 +372,7 @@ def FusedMoEFactory(
         swiglu_limit=swiglu_limit,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        activation_clamp_value=activation_clamp_value,
         activation_situ_beta=activation_situ_beta,
         activation_situ_linear_beta=activation_situ_linear_beta,
         max_capture_size=vllm_config.compilation_config.max_cudagraph_capture_size,
