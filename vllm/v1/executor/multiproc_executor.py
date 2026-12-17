@@ -12,7 +12,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, InvalidStateError
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -69,6 +69,12 @@ from vllm.utils.torch_utils import (
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.executor.abstract import Executor, FailureCallback
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
+from vllm.v1.executor.worker_stall import (
+    RpcStallWatchdog,
+    close_worker_traceback,
+    dump_worker_stall,
+    register_worker_traceback,
+)
 from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
@@ -110,6 +116,7 @@ class FutureWrapper(Future):
 
 class MultiprocExecutor(Executor):
     supports_pp: bool = True
+    _worker_stall_watchdog: RpcStallWatchdog | None = None
 
     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
         self.monitor_workers = monitor_workers
@@ -213,6 +220,20 @@ class MultiprocExecutor(Executor):
 
             # Wait for all local workers to be ready.
             self.workers = WorkerProc.wait_for_ready(unready_workers)
+
+            if envs.VLLM_WORKER_STALL_DUMP_TIMEOUT_SECONDS > 0:
+                self._worker_stall_watchdog = RpcStallWatchdog(
+                    envs.VLLM_WORKER_STALL_DUMP_TIMEOUT_SECONDS,
+                    partial(
+                        dump_worker_stall,
+                        {
+                            w.proc.pid: (w.rank, w.traceback_path)
+                            for w in self.workers
+                            if w.proc.pid is not None
+                        },
+                        persistent_dir=envs.VLLM_WORKER_STALL_DUMP_DIR,
+                    ),
+                )
 
             # The workers have inherited their thread count (see
             # set_multiprocessing_worker_envs); this process only schedules, so
@@ -424,7 +445,9 @@ class MultiprocExecutor(Executor):
             send_method = method
         else:
             send_method = cloudpickle.dumps(method, protocol=pickle.HIGHEST_PROTOCOL)
-        self.rpc_broadcast_mq.enqueue((send_method, args, kwargs, output_rank))
+        watchdog = self._worker_stall_watchdog
+        with watchdog.watch(method, "enqueue") if watchdog else nullcontext():
+            self.rpc_broadcast_mq.enqueue((send_method, args, kwargs, output_rank))
 
         response_mqs: Sequence[MessageQueue] = self.response_mqs
         if output_rank is not None:
@@ -437,7 +460,12 @@ class MultiprocExecutor(Executor):
                     None if deadline is None else max(0.0, deadline - time.monotonic())
                 )
                 try:
-                    status, result = mq.dequeue(timeout=dequeue_timeout)
+                    with (
+                        watchdog.watch(method, "response")
+                        if watchdog
+                        else nullcontext()
+                    ):
+                        status, result = mq.dequeue(timeout=dequeue_timeout)
                 except TimeoutError as e:
                     raise TimeoutError(f"RPC call to {method} timed out.") from e
                 if status != WorkerProc.ResponseStatus.SUCCESS:
@@ -515,6 +543,8 @@ class MultiprocExecutor(Executor):
                 worker_count,
             )
             self.shutting_down = True
+            if self._worker_stall_watchdog is not None:
+                self._worker_stall_watchdog.close()
 
             # Make sure all the worker processes are terminated first.
             if workers := getattr(self, "workers", None):
@@ -587,6 +617,7 @@ class WorkerProcHandle:
     # `peer_worker_response_mqs[i]`
     peer_worker_response_mqs: list[MessageQueue | None]
     death_writer: Connection | None = None
+    traceback_path: str | None = None
 
     @classmethod
     def from_unready_handle(
@@ -594,6 +625,7 @@ class WorkerProcHandle:
         unready_handle: UnreadyWorkerProcHandle,
         worker_response_mq: MessageQueue | None,
         peer_worker_response_mqs: list[MessageQueue | None],
+        traceback_path: str | None = None,
     ) -> "WorkerProcHandle":
         return cls(
             proc=unready_handle.proc,
@@ -601,6 +633,7 @@ class WorkerProcHandle:
             worker_response_mq=worker_response_mq,
             peer_worker_response_mqs=peer_worker_response_mqs,
             death_writer=unready_handle.death_writer,
+            traceback_path=traceback_path,
         )
 
 
@@ -780,6 +813,7 @@ class WorkerProc:
             proc_handle,
             worker_response_mq,
             peer_worker_response_mqs=peer_worker_response_mqs,
+            traceback_path=handles.get("traceback_path"),
         )
 
     @staticmethod
@@ -895,6 +929,7 @@ class WorkerProc:
         set_worker_net_device(kwargs.get("local_rank", 0), kwargs["vllm_config"])
 
         worker = None
+        traceback_file = None
         ready_writer = kwargs.pop("ready_pipe")
         death_pipe = kwargs.pop("death_pipe", None)
 
@@ -924,12 +959,18 @@ class WorkerProc:
 
             worker.monitor_death_pipe(death_pipe, shutdown_requested)
 
+            if envs.VLLM_WORKER_STALL_DUMP_TIMEOUT_SECONDS > 0:
+                traceback_file = register_worker_traceback()
+
             # Send READY once we know everything is loaded
             ready_writer.send(
                 {
                     "status": WorkerProc.READY_STR,
                     "handle": worker.worker_response_mq.export_handle(),
                     "peer_response_handles": worker.peer_response_handles,
+                    "traceback_path": (
+                        traceback_file.name if traceback_file is not None else None
+                    ),
                 }
             )
 
@@ -983,6 +1024,7 @@ class WorkerProc:
             # Clean up once worker exits busy loop
             if worker is not None:
                 worker.shutdown()
+            close_worker_traceback(traceback_file)
 
     class ResponseStatus(Enum):
         SUCCESS = auto()

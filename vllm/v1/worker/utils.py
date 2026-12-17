@@ -638,6 +638,18 @@ def allocate_replayssm_caches(
     """Allocate one block-major ReplaySSM ring pool overlaid across Mamba groups."""
     caches: dict[str, tuple[torch.Tensor, ...]] = {}
     ring_bytes, offsets, _ = get_replayssm_ring_layout(kv_cache_config.kv_cache_groups)
+    for group in kv_cache_config.kv_cache_groups:
+        for name in group.layer_names:
+            spec = _get_per_layer_spec(group, name)
+            if isinstance(spec, MambaSpec) and spec.replayssm_pool_size:
+                caches[name] = tuple(
+                    torch.zeros(
+                        (spec.replayssm_pool_size, *shape), dtype=dtype, device=device
+                    )
+                    for shape, dtype in zip(
+                        spec.replayssm_shapes, spec.replayssm_dtypes, strict=True
+                    )
+                )
     if not offsets:
         return caches
     num_blocks = kv_cache_config.num_blocks
@@ -956,6 +968,7 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
                 layer.impl._v_scale_cache = None
         if hasattr(layer, "replayssm_cache"):
             layer.replayssm_cache = ()
+        layer._replayssm_history_slots = None
         for name in ("_replayssm_ring_start", "_replayssm_prev_num_accepted"):
             if hasattr(layer, name):
                 setattr(layer, name, torch.empty(0, dtype=torch.int32))
@@ -1062,7 +1075,8 @@ def get_replayssm_block_copy_tensors(
     for layer in forward_context.values():
         if not getattr(layer, "use_flashinfer_replayssm", False):
             continue
-        extra_tensors.extend(layer.replayssm_cache)
+        if getattr(layer, "_replayssm_history_slots", None) is None:
+            extra_tensors.extend(layer.replayssm_cache)
         # Group-shared trackers appear once per layer; the block-copy helper
         # deduplicates them by (device, data_ptr()).
         extra_tensors.extend(

@@ -40,6 +40,30 @@ If other strategies don't solve the problem, it's likely that the vLLM instance 
 - `export NCCL_DEBUG=TRACE` to turn on more logging for NCCL.
 - `export VLLM_TRACE_FUNCTION=1` to record all function calls for inspection in the log files to tell which function crashes or hangs. (WARNING: This flag will slow down the token generation by **over 100x**. Do not use unless absolutely needed.)
 
+## Worker RPC stalls
+
+The multiprocessing executor collects a one-time diagnostic dump after a model
+RPC has blocked for 60 seconds, either sending to workers or waiting for a reply.
+`VLLM_WORKER_STALL_DUMP_TIMEOUT_SECONDS` changes this threshold; `0` disables it.
+It does not change `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`, generation, or refit behavior.
+Idle engines and futures that are not being awaited do not trigger collection.
+
+Look for `[worker-stall]` in the engine log. The dump contains Python stacks of
+registered local workers (including async output threads), Linux thread states,
+wait channels and kernel stacks where permitted, process I/O counters, host and
+cgroup pressure, memory usage, dirty/writeback memory, and block-device counters.
+Two snapshots one second apart help identify I/O progress. Python stacks can be
+requested even when a native call holds the worker GIL; they do not include native
+CUDA/NCCL backtraces. Workers on other nodes are not signaled by this executor.
+
+Collection writes to `/tmp/vllm-worker-stall-*.log` and worker `.trace` files first,
+independently of logging. Set `VLLM_WORKER_STALL_DUMP_DIR` to a persistent shared
+directory to retain them after a Slurm allocation ends. Full files are copied
+under `<directory>/<hostname>/` in the background, with three attempts and a
+ten-second timeout per attempt. Copy failures are logged and do not fail inference.
+If shared storage stays unavailable until the allocation ends, persistence cannot
+be guaranteed; bounded stack and Linux snapshot excerpts also go to the engine log.
+
 ## Breakpoints
 
 Setting normal `pdb` breakpoints may not work in vLLM's codebase if they are executed in a subprocess. You will experience something like:

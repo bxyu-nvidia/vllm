@@ -589,9 +589,21 @@ def test_shortcut_routed_input_precedes_mixer_shared_input_follows(
 
 
 @pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize(
+    "hidden_replay,history_pool",
+    [(False, False), (False, True), (True, False), (True, True)],
+)
+@pytest.mark.parametrize("replay_window", [0, 4])
 @torch.inference_mode()
 def test_gdp_cached_speculation_matches_accepted_sequence(
-    tmp_path, dist_init, workspace_init, capture
+    tmp_path,
+    dist_init,
+    workspace_init,
+    capture,
+    hidden_replay,
+    history_pool,
+    replay_window,
+    monkeypatch,
 ):
     """Real GDP conv+recurrence: prefix hit, mixed prefill/decode, rejects and reuse."""
     from tests.kernels.mamba.test_gdp_replayssm import reference
@@ -602,25 +614,24 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
         share_replayssm_ring_trackers,
     )
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-    from vllm.model_executor.layers.mamba.ops.gdp_replayssm import (
-        gdp_replayssm_materialize,
-    )
     from vllm.model_executor.layers.mamba.ops.ssu_dispatch import _ReplaySSMGroupContext
     from vllm.model_executor.models.nemotron4 import Nemotron4GDPMixer
     from vllm.v1.attention.backends.gdp_attn import GDPAttentionMetadataBuilder
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
 
+    monkeypatch.setenv("VLLM_GDP_REPLAY_HIDDEN_INPUTS", str(int(hidden_replay)))
     torch.manual_seed(32)
     cfg = _config(
         layer_types=["linear_attention"],
         gdp_head_dim=64,
+        gdp_num_householder=3,
         gdp_num_heads=2,
         gdp_num_groups=2,
     )
     mc = _save_config(tmp_path, cfg)
     spec = SpeculativeConfig(
         method="mtp",
-        num_speculative_tokens=2,
+        num_speculative_tokens=7,
         target_model_config=mc,
         target_parallel_config=ParallelConfig(),
     )
@@ -629,7 +640,7 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
         speculative_config=spec,
         cache_config=CacheConfig(
             use_replayssm=True,
-            replayssm_buffer_len=4,
+            replayssm_buffer_len=replay_window,
             block_size=16,
             mamba_block_size=16,
             mamba_cache_mode="align",
@@ -649,7 +660,9 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
         _initialize(mixer)
         cache_spec = mixer.get_kv_cache_spec(vc)
         assert cache_spec.num_speculative_blocks == 0
-        assert len(cache_spec.replayssm_shapes) == 4
+        assert cache_spec.num_prefill_checkpoint_blocks == 0
+        assert cache_spec.prefill_checkpoint_alignment is None
+        assert len(cache_spec.replayssm_shapes) == (1 if hidden_replay else 4)
         blocks = 20
         pages = torch.zeros(
             blocks, 1, 1, cache_spec.page_size_bytes + 64, dtype=torch.uint8
@@ -660,10 +673,18 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
             mixer.get_replayssm_state_shape(), mixer.get_replayssm_state_dtype()
         ):
             size = math.prod(shape)
-            backing = torch.zeros(blocks, size + 32, dtype=dtype)
-            rings.append(backing[:, :size].view(blocks, *shape))
+            ring_slots = 2 if history_pool else blocks
+            backing = torch.zeros(ring_slots, size + 32, dtype=dtype)
+            rings.append(backing[:, :size].view(ring_slots, *shape))
         mixer.replayssm_cache = tuple(rings)
         share_replayssm_ring_trackers([mixer.prefix], {mixer.prefix: mixer})
+        history_indices = None
+        if history_pool:
+            history_indices = torch.tensor([0, 1], dtype=torch.int32)
+            mixer._replayssm_history_slots = torch.full(
+                (blocks,), -1, dtype=torch.int32
+            )
+            mixer._replayssm_history_slots[torch.tensor([3, 10])] = history_indices
         builder = GDPAttentionMetadataBuilder(
             cache_spec, [mixer.prefix], vc, torch.device("cuda")
         )
@@ -673,12 +694,24 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
         )
         group = _ReplaySSMGroupContext.create([mixer], table, "align", 16, 2)
         weight = mixer.conv1d.weight[:, 0].float()
-        histories = [torch.randn(35, mixer.conv_dim), torch.randn(7, mixer.conv_dim)]
-        gates_a = [torch.randn(t.shape[0], mixer.num_heads) for t in histories]
-        gates_b = [
-            torch.randn(t.shape[0], mixer.num_householder * mixer.num_heads)
-            for t in histories
-        ]
+
+        def tokens(length):
+            hidden = torch.randn(length, cfg.hidden_size)
+            projected, _ = mixer.in_proj(hidden)
+            _, x, b, a = projected.split(
+                [
+                    mixer.value_dim,
+                    mixer.conv_dim,
+                    mixer.num_householder * mixer.num_heads,
+                    mixer.num_heads,
+                ],
+                dim=-1,
+            )
+            return x.clone(), a.clone(), b.clone(), hidden
+
+        histories, gates_a, gates_b, initial_hidden = map(
+            list, zip(tokens(35), tokens(7))
+        )
 
         def metadata(lengths, query, prefilling, accepted=None):
             common = create_common_attn_metadata(
@@ -695,10 +728,10 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
                 0, common, **runner_metadata.get_extra_attn_kwargs(builder, len(query))
             )
 
-        def run(meta, x, a, b):
+        def run(meta, x, a, b, hidden):
             out = torch.zeros(x.shape[0], mixer.num_heads, mixer.head_dim)
             with set_forward_context({mixer.prefix: meta}, vc):
-                mixer._forward(x, b, a, out)
+                mixer._forward(x, b, a, out, hidden)
             return out
 
         def oracle(x, a, b):
@@ -725,30 +758,62 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
                 mixer.dt_bias,
             )
 
-        prefill = metadata([35, 7], [35, 7], [True, True])
-        assert prefill.checkpoint_meta.checkpoint_offsets.tolist() == [16, 0]
+        # Ordinary GDP's scheduler ends the first chunk at the reusable
+        # boundary. The suffix must not change that cached canonical state.
+        if history_pool:
+            mixer._replayssm_history_slots[1] = history_indices[0]
+        prefill = metadata([16, 7], [16, 7], [True, True])
         result = run(
-            prefill, torch.cat(histories), torch.cat(gates_a), torch.cat(gates_b)
+            prefill,
+            torch.cat([histories[0][:16], histories[1]]),
+            torch.cat([gates_a[0][:16], gates_a[1]]),
+            torch.cat([gates_b[0][:16], gates_b[1]]),
+            torch.cat([initial_hidden[0][:16], initial_hidden[1]]),
         )
         refs = [oracle(*values) for values in zip(histories, gates_a, gates_b)]
         torch.testing.assert_close(
-            result[:35].float(), refs[0][0], atol=0.002, rtol=0.04
+            result[:16].float(), refs[0][0][:16], atol=0.002, rtol=0.04
         )
         torch.testing.assert_close(
-            mixer.kv_cache[1][2], refs[0][1][15], atol=0.008, rtol=0.05
+            result[16:].float(), refs[1][0], atol=0.002, rtol=0.04
         )
         conv = (
             mixer.kv_cache[0]
             if is_conv_state_dim_first()
             else mixer.kv_cache[0].transpose(-1, -2)
         )
+        prefix_state = mixer.kv_cache[1][1].clone()
+        prefix_conv = conv[1].clone()
+        group.migrate_live_slots(
+            idx_mapping=None,
+            src_cols=torch.tensor([0], dtype=torch.int32),
+            dst_cols=torch.tensor([2], dtype=torch.int32),
+            initial_state_cols=torch.tensor([0], dtype=torch.int32),
+            num_reqs=1,
+            request_history_slots=None
+            if history_indices is None
+            else history_indices[:1],
+        )
+        suffix = run(
+            metadata([35], [19], [True]),
+            histories[0][16:],
+            gates_a[0][16:],
+            gates_b[0][16:],
+            initial_hidden[0][16:],
+        )
         torch.testing.assert_close(
-            conv[2, :, :3], histories[0][13:16].T, atol=0, rtol=0
+            suffix.float(), refs[0][0][16:], atol=0.002, rtol=0.04
+        )
+        torch.testing.assert_close(mixer.kv_cache[1][1], prefix_state, atol=0, rtol=0)
+        torch.testing.assert_close(conv[1], prefix_conv, atol=0, rtol=0)
+        torch.testing.assert_close(prefix_state, refs[0][1][15], atol=0.008, rtol=0.05)
+        torch.testing.assert_close(
+            conv[1, :, :3], histories[0][13:16].T, atol=0, rtol=0
         )
 
-        # A new request resumes from the internal prefix with stale destination rings.
+        # A new request resumes from the prefix with stale destination rings.
         # The second row continues as chunked prefill while row zero verifies drafts.
-        table[0] = torch.arange(2, 10, dtype=torch.int32)
+        table[0] = torch.tensor([1, 3, 4, 5, 6, 7, 8, 9], dtype=torch.int32)
         mixer._replayssm_ring_start[3] = 5
         mixer._replayssm_prev_num_accepted[3] = 4
         group.migrate_live_slots(
@@ -757,6 +822,7 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
             dst_cols=torch.tensor([1, 0], dtype=torch.int32),
             initial_state_cols=torch.tensor([0, 0], dtype=torch.int32),
             num_reqs=2,
+            request_history_slots=history_indices,
         )
         group.reset_new_slots(
             idx_mapping=None,
@@ -774,11 +840,9 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
         for step in range(14):
             computed = [h.shape[0] for h in histories]
             queries = [3, 5 if step == 0 else 2]
-            new_x = [torch.randn(n, mixer.conv_dim) for n in queries]
-            new_a = [torch.randn(n, mixer.num_heads) for n in queries]
-            new_b = [
-                torch.randn(n, mixer.num_householder * mixer.num_heads) for n in queries
-            ]
+            new_x, new_a, new_b, new_hidden = map(
+                list, zip(*(tokens(n) for n in queries))
+            )
             lengths = [c + n for c, n in zip(computed, queries)]
             src_cols = live_cols
             dst_cols = torch.tensor([(n - 1) // 16 for n in lengths], dtype=torch.int32)
@@ -788,17 +852,18 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
                 dst_cols=dst_cols,
                 initial_state_cols=src_cols,
                 num_reqs=2,
+                request_history_slots=history_indices,
             )
             meta = metadata(lengths, queries, [False, step == 0], previous_accepted)
             x, a, b = map(torch.cat, (new_x, new_a, new_b))
             before = [t.clone() for t in (*mixer.kv_cache, *rings)]
-            result = run(meta, x, a, b)
+            result = run(meta, x, a, b, torch.cat(new_hidden))
             if capture and step > 0:
                 for tensor, saved in zip((*mixer.kv_cache, *rings), before):
                     tensor.copy_(saved)
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    captured = run(meta, x, a, b)
+                    captured = run(meta, x, a, b, torch.cat(new_hidden))
                 for tensor, saved in zip((*mixer.kv_cache, *rings), before):
                     tensor.copy_(saved)
                 graph.replay()
@@ -820,9 +885,9 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
                     ref[-queries[row] :],
                     atol=0.004,
                     rtol=0.06,
-                    msg=lambda message,
-                    step=step,
-                    row=row: f"step={step}, row={row}: {message}",
+                    msg=lambda message, step=step, row=row: (
+                        f"step={step}, row={row}: {message}"
+                    ),
                 )
                 histories[row], gates_a[row], gates_b[row] = [
                     t[: computed[row] + accepts[row]] for t in full
@@ -844,9 +909,7 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
             )
             group.materialize()
             live = table.gather(1, dst_cols.long()[:, None]).flatten()
-            gdp_replayssm_materialize(
-                mixer.kv_cache[1],
-                tuple(rings),
+            mixer.materialize_replayssm(
                 live,
                 torch.tensor([18, 19], dtype=torch.int32),
                 mixer._replayssm_ring_start[live],
@@ -889,3 +952,106 @@ def test_gdp_replay_rejects_incompatible_state_contract(tmp_path, mamba, cache, 
             cache_config=CacheConfig(use_replayssm=True, **cache),
             mamba_config=MambaConfig(**mamba),
         )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("enabled", [False, True])
+def test_hidden_replay_copy_contract_without_current_config(monkeypatch, enabled):
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum as Kind
+
+    monkeypatch.setenv("VLLM_GDP_REPLAY_HIDDEN_INPUTS", str(int(enabled)))
+    for model in (Nemotron4ForCausalLM, Nemotron4ForConditionalGeneration):
+        funcs = model.get_mamba_state_copy_funcs({Kind.GDP, Kind.GDN_ATTN})
+        assert len(funcs[Kind.GDP]) == (3 if enabled else 2)
+        assert len(funcs[Kind.GDN_ATTN]) == 2
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("window", [0, 1, 8, 16])
+def test_hidden_gdp_replay_small_windows_keep_mtp_rollback(
+    tmp_path, monkeypatch, window
+):
+    from vllm.config import CacheConfig
+    from vllm.config.mamba import MambaConfig
+
+    monkeypatch.setenv("VLLM_GDP_REPLAY_HIDDEN_INPUTS", "1")
+    mc = _save_config(tmp_path, _config(layer_types=["linear_attention"]))
+    vc = VllmConfig(
+        model_config=mc,
+        speculative_config=SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=7,
+            target_model_config=mc,
+            target_parallel_config=ParallelConfig(),
+        ),
+        cache_config=CacheConfig(use_replayssm=True, replayssm_buffer_len=window),
+        mamba_config=MambaConfig(backend="flashinfer"),
+    )
+    assert vc.cache_config.replayssm_buffer_len == window
+    # Query width is independent of the checkpoint threshold.
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models.nemotron4 import Nemotron4GDPMixer
+
+    mixer = SimpleNamespace(
+        use_replayssm=True,
+        use_hidden_replayssm=True,
+        replayssm_buffer_len=window,
+        num_spec=7,
+        config=mc.hf_text_config,
+    )
+    assert Nemotron4GDPMixer.get_replayssm_state_shape(mixer) == (
+        (max(window, 8) + 8 + 3, mc.hf_text_config.hidden_size),
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "window,value_dtype",
+    [(0, torch.float32), (1, torch.bfloat16), (16, torch.bfloat16)],
+)
+def test_gdp_replay_correction_history_budget(window, value_dtype):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models.nemotron4 import Nemotron4GDPMixer
+
+    mixer = SimpleNamespace(
+        use_replayssm=True,
+        use_hidden_replayssm=False,
+        replayssm_buffer_len=window,
+        num_spec=7,
+        num_heads=40,
+        num_householder=3,
+        key_head_dim=128,
+        head_dim=64,
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+    )
+    shapes = Nemotron4GDPMixer.get_replayssm_state_shape(mixer)
+    dtypes = Nemotron4GDPMixer.get_replayssm_state_dtype(mixer)
+    assert dtypes == (torch.bfloat16, value_dtype, torch.float32, torch.float32)
+    slot_bytes = sum(
+        math.prod(shape) * torch.tensor([], dtype=dtype).element_size()
+        for shape, dtype in zip(shapes, dtypes, strict=True)
+    )
+    assert slot_bytes == (window + 8) * (62080 if window == 0 else 46720)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("enabled", [False, True])
+def test_gdp_replay_history_layout_participates_in_config_hash(
+    tmp_path, monkeypatch, enabled
+):
+    from vllm.config import CacheConfig
+    from vllm.config.mamba import MambaConfig
+
+    mc = _save_config(tmp_path, _config(layer_types=["linear_attention"]))
+    vc = VllmConfig(
+        model_config=mc,
+        cache_config=CacheConfig(use_replayssm=enabled),
+        mamba_config=MambaConfig(backend="flashinfer"),
+    )
+    monkeypatch.setenv("VLLM_GDP_REPLAY_HIDDEN_INPUTS", "0")
+    projected = vc.compute_hash()
+    monkeypatch.setenv("VLLM_GDP_REPLAY_HIDDEN_INPUTS", "1")
+    hidden = vc.compute_hash()
+    assert (projected != hidden) == enabled

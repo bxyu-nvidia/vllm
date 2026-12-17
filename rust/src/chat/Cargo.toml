@@ -10,12 +10,15 @@ asynk-strim-attr.workspace = true
 easy-ext.workspace = true
 futures.workspace = true
 half.workspace = true
+image.workspace = true
 itertools.workspace = true
 llm-multimodal.workspace = true
 minijinja.workspace = true
 minijinja-contrib.workspace = true
 ndarray.workspace = true
 openai-harmony.workspace = true
+regex-automata.workspace = true
+regex-syntax.workspace = true
 reqwest-0-13.workspace = true
 serde.workspace = true
 serde-json-fmt.workspace = true
@@ -41,6 +44,7 @@ xgrammar-structural-tag.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+base64.workspace = true
 bytes.workspace = true
 clap.workspace = true
 expect-test.workspace = true

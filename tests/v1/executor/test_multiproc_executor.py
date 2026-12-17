@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
 import weakref
 from collections import deque
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from typing import Any
 import pytest
 
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
+from vllm.v1.executor.worker_stall import RpcStallWatchdog
 from vllm.v1.outputs import DraftTokenIds
 
 
@@ -101,3 +103,46 @@ def test_model_rpc_uses_execute_model_timeout(monkeypatch, method, result, stall
             getattr(executor, method)()
     else:
         assert getattr(executor, method)() is result
+
+
+@pytest.mark.parametrize("phase", ["enqueue", "response"])
+def test_first_rpc_stall_dumps_before_preserving_original_timeout(monkeypatch, phase):
+    """Exercise the production RPC path without a GPU or a live worker."""
+    monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "7")
+    dumped = threading.Event()
+    calls = []
+
+    def dump(*args):
+        calls.append(args)
+        dumped.set()
+
+    original = TimeoutError("worker did not respond")
+
+    def enqueue(payload):
+        if phase == "enqueue":
+            assert dumped.wait(2)
+
+    def dequeue(*, timeout):
+        assert 0 < timeout <= 7
+        if phase == "response":
+            assert dumped.wait(2)
+        raise original
+
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.is_failed = False
+    executor.output_rank = 0
+    executor.kv_output_aggregator = None
+    executor.ec_output_aggregator = None
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=enqueue)
+    executor.response_mqs = [SimpleNamespace(dequeue=dequeue)]
+    executor._worker_stall_watchdog = RpcStallWatchdog(0.05, dump)
+    try:
+        future = executor.sample_tokens(None, non_block=True)
+        with pytest.raises(TimeoutError, match="sample_tokens timed out") as caught:
+            future.result()
+        assert caught.value.__cause__ is original
+        assert len(calls) == 1
+        assert calls[0][:2] == ("sample_tokens", phase)
+    finally:
+        executor._worker_stall_watchdog.close()

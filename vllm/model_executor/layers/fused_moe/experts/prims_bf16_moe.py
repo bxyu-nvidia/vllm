@@ -21,6 +21,7 @@ class PrimsBf16Experts(TrtLlmBf16ExpertsModular):
         )
 
     def process_weights_after_loading(self, layer) -> None:
+        super().process_weights_after_loading(layer)
         self._resident_weights = None
         if layer.dwdp_manager is not None and layer.dwdp_manager.merge_free:
             assert layer.dwdp_expert_range is not None

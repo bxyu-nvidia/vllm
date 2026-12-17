@@ -6,6 +6,25 @@ It should still be considered experimental, and is not feature-complete. We are 
 
 See <https://github.com/Inferact/vllm-frontend-rs> for the original commit history before it was moved into the main vllm repo.
 
+## Multimodal requests
+
+NT4 image requests use the checkpoint's `processor_config.json` image markers
+and image resize configuration. The Rust processor matches the Python NT4
+pixel transform and sends an unpadded tensor per image. NT4 video input is not
+implemented in this frontend.
+
+The Rust frontend limits HTTP request bodies and incoming gRPC messages to
+32 MiB by default. Set `VLLM_HTTP_MAX_REQUEST_BODY_BYTES=268435456` before launch
+for a 256 MiB limit when sending documents as base64 images. This is separate
+from decoded-media limits and `--max-model-len`. Also set `--limit-mm-per-prompt`
+to accommodate the number of pages; requests exceeding that count still fail.
+The startup log reports the effective request-body limit.
+
+CPU parity fixtures can be regenerated with
+`.venv/bin/python rust/src/chat/src/multimodal/nemotron4/fixtures/generate.py`.
+They exercise RGB/alpha handling, resize alignment and normalized pixel values
+against the Python processor without loading model weights.
+
 ## Architecture
 
 The component is organized as a Cargo workspace with several crates, layered bottom-up:

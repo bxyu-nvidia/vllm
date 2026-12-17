@@ -65,6 +65,8 @@ class PendingAuxOutput:
 
     connector: AuxOutputWorkerConnector
     request_ids: list[str]
+    # Snapshot membership: later steps may change metadata before this is consumed.
+    tracked_request_ids: frozenset[str]
     token_starts: np.ndarray
     query_start_loc: np.ndarray
     # GPU snapshot taken on the main stream.
@@ -186,11 +188,21 @@ class AuxOutputWorkerConnector:
             return None
 
         request_ids = list(input_batch.req_ids)
+        tracked_request_ids = frozenset(
+            request_id
+            for request_id in request_ids
+            if not self._use_capture_handoff
+            or request_id in self._step_metadata.requests
+        )
+        if not tracked_request_ids:
+            return None
+        # Keep full batch offsets, including uncaptured requests and MTP rows.
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
         pending_output = PendingAuxOutput(
             connector=self,
             request_ids=request_ids,
+            tracked_request_ids=tracked_request_ids,
             token_starts=input_batch.num_computed_tokens_np,
             query_start_loc=query_start_loc,
             routed_experts_gpu=self._capturer.snapshot_routing_data(num_rows),
@@ -201,7 +213,8 @@ class AuxOutputWorkerConnector:
             )
             self._pending_outputs.append(pending_output)
             for request_id in pending_output.request_ids:
-                self._requests[request_id].pending_outputs += 1
+                if request_id in pending_output.tracked_request_ids:
+                    self._requests[request_id].pending_outputs += 1
         return pending_output
 
     def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
@@ -218,6 +231,8 @@ class AuxOutputWorkerConnector:
             finally:
                 self._pending_outputs.remove(pending)
                 for request_id in pending.request_ids:
+                    if request_id not in pending.tracked_request_ids:
+                        continue
                     state = self._requests[request_id]
                     state.pending_outputs -= 1
                     if state.pending_outputs == 0 and state.finished:
@@ -259,6 +274,8 @@ class AuxOutputWorkerConnector:
             num_rejected,
             strict=True,
         ):
+            if request_id not in pending.tracked_request_ids:
+                continue
             request_num_tokens = end - start
             assert request_num_tokens > 0, (
                 "auxiliary output request token count must be positive"

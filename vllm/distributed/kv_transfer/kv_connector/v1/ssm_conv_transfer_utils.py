@@ -157,6 +157,15 @@ def derive_mamba_conv_split(
     ).element_size()
     conv_state_bytes = torch.Size(mamba_spec.shapes[0]).numel() * conv_dtype_size
     ssm_state_bytes = torch.Size(mamba_spec.shapes[1]).numel() * ssm_dtype_size
+    # Hidden-input GDP replay adds replicated convolution context after S.
+    # Include it in the contiguous tail region for equal-TP transfer.
+    if len(mamba_spec.shapes) > 2:
+        if mamba_spec.mamba_type != MambaAttentionBackendEnum.GDP:
+            raise ValueError("Additional canonical states are only supported for GDP")
+        ssm_state_bytes += sum(
+            math.prod(shape) * dtype.itemsize
+            for shape, dtype in zip(mamba_spec.shapes[2:], mamba_spec.dtypes[2:])
+        )
 
     local_proj_dims: tuple[int, ...]
     if mamba_spec.mamba_type == MambaAttentionBackendEnum.MAMBA1:

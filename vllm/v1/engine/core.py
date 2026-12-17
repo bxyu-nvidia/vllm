@@ -80,7 +80,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
-from vllm.v1.engine.capture import validate_capture_handoff
+from vllm.v1.engine.capture import CAPTURE_CONTEXT_KEY, validate_capture_handoff
 from vllm.v1.engine.capture_runtime import EngineCapture
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
@@ -1121,12 +1121,19 @@ class EngineCore:
         This function could be directly used in input processing thread to allow
         request initialization running in parallel with Model forward
         """
+        use_capture_handoff = False
         if self.vllm_config.aux_output_config.use_capture_handoff:
             if self.capture_runtime is None:
                 raise RuntimeError(
                     "use_capture_handoff requires a configured capture adapter"
                 )
-            validate_capture_handoff(request)
+            params = request.sampling_params
+            # Check presence, not truthiness: malformed capture must still fail.
+            use_capture_handoff = params is not None and CAPTURE_CONTEXT_KEY in (
+                params.extra_args or {}
+            )
+            if use_capture_handoff:
+                validate_capture_handoff(request)
         # Note on thread safety: no race condition.
         # `mm_receiver_cache` is reset at the end of LLMEngine init,
         # and will only be accessed in the input processing thread afterwards.
@@ -1136,7 +1143,8 @@ class EngineCore:
             )
 
         req = Request.from_engine_core_request(request, self.request_block_hasher)
-        if self.vllm_config.aux_output_config.use_capture_handoff:
+        req.use_capture_handoff = use_capture_handoff
+        if use_capture_handoff:
             assert req.sampling_params is not None
             req.max_cache_hit_length = req.sampling_params.routed_experts_prompt_start
         if req.use_structured_output:
