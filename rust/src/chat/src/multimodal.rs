@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
@@ -52,6 +53,38 @@ use self::expand::expand_prompt_token_ids;
 pub use self::input::MultimodalInput;
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
+
+/// Server-side processor overrides supported by the Rust frontend.
+/// Currently only Nemotron4 image resizing is supported.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MmProcessorKwargs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<MmImageSize>,
+}
+
+impl<'de> Deserialize<'de> for MmProcessorKwargs {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let mut kwargs = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let size = kwargs
+            .remove("size")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(serde::de::Error::custom)?;
+        if let Some(key) = kwargs.keys().next() {
+            return Err(serde::de::Error::unknown_field(key, &["size"]));
+        }
+        Ok(Self { size })
+    }
+}
+
+/// Resize limit before alignment to the model's image patch grid.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MmImageSize {
+    pub longest_edge: NonZeroU32,
+}
 
 /// Resolved multimodal support for one loaded model.
 #[derive(Clone)]
@@ -360,6 +393,7 @@ impl MultimodalModelInfo {
         files: MultimodalConfigFiles<'_>,
         tokenizer: DynTokenizer,
         limit_mm_per_prompt: MmLimitPerPrompt,
+        mm_processor_kwargs: &MmProcessorKwargs,
     ) -> Result<Option<Self>> {
         let mut config: serde_json::Value = match files.config {
             Some(path) => {
@@ -370,13 +404,23 @@ impl MultimodalModelInfo {
             }
             None => serde_json::Value::Object(Default::default()),
         };
-        let preprocessor_config = load_preprocessor_config(
+        if mm_processor_kwargs.size.is_some() && config["model_type"] != "nemotron4" {
+            bail_multimodal!("--mm-processor-kwargs size is only supported for Nemotron4 images");
+        }
+        let mut preprocessor_config = load_preprocessor_config(
             files.preprocessor_config,
             "preprocessor_config.json",
             files.processor_config,
             "image_processor",
         )?
         .unwrap_or_default();
+        if let Some(size) = &mm_processor_kwargs.size {
+            // Replace the checkpoint size, just as the Python processor does.
+            preprocessor_config.size = Some(HashMap::from([(
+                "longest_edge".to_string(),
+                size.longest_edge.get(),
+            )]));
+        }
         let video_preprocessor_config = load_preprocessor_config(
             files.video_preprocessor_config,
             "video_preprocessor_config.json",

@@ -9,7 +9,7 @@ use vllm_text::backend::hf::HfOverrides;
 use vllm_text::{DynTextBackend, GenerationConfigMode, TextBackend};
 
 use crate::error::Result;
-use crate::multimodal::{MmLimitPerPrompt, MultimodalModelInfo};
+use crate::multimodal::{MmLimitPerPrompt, MmProcessorKwargs, MultimodalModelInfo};
 use crate::output::DynChatOutputProcessor;
 use crate::renderer::DynChatRenderer;
 use crate::request::ChatRequest;
@@ -67,6 +67,8 @@ pub struct LoadModelBackendsOptions {
     pub revision: Option<String>,
     /// JSON Merge Patch applied to the model config before loading any backend.
     pub hf_overrides: HfOverrides,
+    /// Server-side multimodal processor overrides.
+    pub mm_processor_kwargs: MmProcessorKwargs,
     /// Which generation-config sampling defaults to inherit.
     pub generation_config: GenerationConfigMode,
     /// Which chat renderer implementation to use.

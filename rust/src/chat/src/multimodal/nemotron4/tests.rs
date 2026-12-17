@@ -108,6 +108,7 @@ async fn nemotron4_renders_and_sends_unpadded_images_with_correct_embedding_mask
         },
         tokenizer.clone(),
         HashMap::from([(MmModality::Image, MmLimitSpec::Count(256))]),
+        &Default::default(),
     )
     .unwrap()
     .unwrap();
@@ -195,6 +196,158 @@ async fn nemotron4_renders_and_sends_unpadded_images_with_correct_embedding_mask
             .await,
         Err(crate::error::Error::MmLimitExceeded { limit: 1, .. })
     ));
+}
+
+#[tokio::test]
+async fn nemotron4_server_image_overrides_resize_pixels_and_prompt_tokens() {
+    use crate::backend::hf::HfChatBackend;
+    use crate::{ChatBackend, LoadModelBackendsOptions};
+    use vllm_text::backend::hf::ResolvedModelFiles;
+
+    let directory = tempfile::tempdir().unwrap();
+    let model = directory.path().to_str().unwrap();
+    let original_config = json!({"model_type":"nemotron4", "image_token_id":1000,
+        "vision_config":{"patch_size":14,"image_size":1036}, "spatial_merge_size":2});
+    std::fs::write(
+        directory.path().join("config.json"),
+        original_config.to_string(),
+    )
+    .unwrap();
+    std::fs::write(directory.path().join("tokenizer.json"), "{}").unwrap();
+    std::fs::write(
+        directory.path().join("tokenizer_config.json"),
+        r#"{"chat_template":"{{ messages[0].content }}"}"#,
+    )
+    .unwrap();
+    let tokenizer = Arc::new(
+        TestTokenizer::new()
+            .with_special_token("<img>", 1000)
+            .with_special_token("<image_break>", 1001)
+            .with_special_token("</img>", 1002),
+    );
+    let media = llm_multimodal::MediaContentPart::ImageUrl {
+        url: image_url(2048, 28),
+        detail: None,
+        uuid: None,
+    };
+    // CLI size wins over both checkpoint formats, including square-size exports.
+    for source in [
+        None,
+        Some("preprocessor_config.json"),
+        Some("processor_config.json"),
+    ] {
+        for checkpoint_size in [
+            json!({"longest_edge":1036}),
+            json!({"height":512,"width":512}),
+        ] {
+            if let Some(source) = source {
+                let mut value = json!({"size":checkpoint_size});
+                if source == "processor_config.json" {
+                    value = json!({"image_processor":value});
+                }
+                std::fs::write(directory.path().join(source), value.to_string()).unwrap();
+            }
+            let options = LoadModelBackendsOptions {
+                hf_overrides: serde_json::from_value(json!({"vision_config":{"image_size":2072}}))
+                    .unwrap(),
+                mm_processor_kwargs: serde_json::from_value(json!({"size":{"longest_edge":2048}}))
+                    .unwrap(),
+                ..Default::default()
+            };
+            let mut files = ResolvedModelFiles::new(model, None).await.unwrap();
+            files.apply_overrides(&options.hf_overrides).unwrap();
+            let patched: Value = serde_json::from_slice(
+                &std::fs::read(files.config_path.as_ref().unwrap()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                patched["vision_config"],
+                json!({"patch_size":14,"image_size":2072})
+            );
+            let backend = HfChatBackend::from_resolved_model_files(
+                files,
+                model.into(),
+                options,
+                tokenizer.clone(),
+            )
+            .unwrap();
+            let mut tokens = vec![1000];
+            let features = backend
+                .multimodal_model_info()
+                .unwrap()
+                .prepare_multimodal(
+                    vec![media.clone()],
+                    &mut tokens,
+                    ModelDtype::BFloat16,
+                    Some(8192),
+                )
+                .await
+                .unwrap();
+            // 2048 rounds up to 74 merged patches plus one row-end token.
+            assert_eq!(tokens, [vec![1000; 74], vec![1002]].concat());
+            assert_eq!(features[0].mm_position.length, 75);
+            let Some(MmKwargValue::Tensor(tensor)) =
+                &features[0].data.as_ref().unwrap()["pixel_values"].data
+            else {
+                panic!("expected image pixels")
+            };
+            assert_eq!(tensor.shape, vec![3, 28, 2072]);
+            if let Some(source) = source {
+                std::fs::remove_file(directory.path().join(source)).unwrap();
+            }
+        }
+    }
+    // Neither override mutates the checkpoint, and no flag retains the 1036px default.
+    assert_eq!(
+        serde_json::from_slice::<Value>(
+            &std::fs::read(directory.path().join("config.json")).unwrap()
+        )
+        .unwrap(),
+        original_config
+    );
+    let backend = HfChatBackend::from_resolved_model_files(
+        ResolvedModelFiles::new(model, None).await.unwrap(),
+        model.into(),
+        LoadModelBackendsOptions::default(),
+        tokenizer,
+    )
+    .unwrap();
+    let mut tokens = vec![1000];
+    let features = backend
+        .multimodal_model_info()
+        .unwrap()
+        .prepare_multimodal(vec![media], &mut tokens, ModelDtype::BFloat16, Some(8192))
+        .await
+        .unwrap();
+    assert_eq!(features[0].mm_position.length, 38);
+    let Some(MmKwargValue::Tensor(tensor)) =
+        &features[0].data.as_ref().unwrap()["pixel_values"].data
+    else {
+        panic!("expected image pixels")
+    };
+    assert_eq!(tensor.shape, vec![3, 28, 1036]);
+}
+
+#[test]
+fn image_size_override_rejects_unsupported_model_instead_of_ignoring_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.json");
+    std::fs::write(&config, r#"{"model_type":"qwen3_vl"}"#).unwrap();
+    let error = MultimodalModelInfo::from_paths(
+        "test".into(),
+        Some("qwen3_vl".into()),
+        MultimodalConfigFiles {
+            config: Some(&config),
+            ..Default::default()
+        },
+        Arc::new(TestTokenizer::new()),
+        HashMap::new(),
+        &serde_json::from_value(json!({"size":{"longest_edge":2048}})).unwrap(),
+    )
+    .err()
+    .expect("unsupported model should fail at startup");
+    assert!(matches!(error, crate::error::Error::Multimodal(message)
+        if message.contains("only supported for Nemotron4")));
 }
 
 #[tokio::test]

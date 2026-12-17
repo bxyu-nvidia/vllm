@@ -74,6 +74,7 @@ async fn build_state(config: &RenderConfig) -> Result<Arc<RenderState>> {
         LoadModelBackendsOptions {
             revision: config.revision.clone(),
             hf_overrides: config.hf_overrides.clone(),
+            mm_processor_kwargs: Default::default(),
             generation_config: Default::default(),
             renderer: config.renderer,
             language_model_only: true,

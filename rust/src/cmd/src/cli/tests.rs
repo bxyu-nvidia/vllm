@@ -195,6 +195,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         chat_template: None,
                         default_chat_template_kwargs: None,
                         limit_mm_per_prompt: {},
+                        mm_processor_kwargs: None,
                         lora_modules: [],
                         chat_template_content_format: Auto,
                         enable_log_requests: false,
@@ -1064,6 +1065,7 @@ fn frontend_args_accept_json() {
                         chat_template: None,
                         default_chat_template_kwargs: None,
                         limit_mm_per_prompt: {},
+                        mm_processor_kwargs: None,
                         lora_modules: [],
                         chat_template_content_format: Auto,
                         enable_log_requests: false,
@@ -1208,6 +1210,98 @@ fn hf_overrides_preserve_merge_patch_in_cli_and_python_bootstrap() {
         serde_json::to_value(args.into_config().hf_overrides).unwrap(),
         expected
     );
+}
+
+#[test]
+fn nemotron4_image_overrides_reach_both_frontend_and_engine() {
+    let kwargs = r#"{"size":{"longest_edge":2048}}"#;
+    let hf = r#"{"vision_config":{"image_size":2072}}"#;
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "nemotron4",
+        "--mm-processor-kwargs",
+        kwargs,
+        "--hf-overrides",
+        hf,
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args")
+    };
+    let engine = args.to_managed_engine_config(1234);
+    for (flag, expected) in [("--mm-processor-kwargs", kwargs), ("--hf-overrides", hf)] {
+        let index = engine.python_args.iter().position(|arg| arg == flag).unwrap();
+        assert_eq!(
+            engine.python_args.iter().filter(|arg| *arg == flag).count(),
+            1
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&engine.python_args[index + 1]).unwrap(),
+            serde_json::from_str::<serde_json::Value>(expected).unwrap(),
+        );
+    }
+    let config = args.to_frontend_config("tcp://127.0.0.1:1234".to_string());
+    assert_eq!(
+        serde_json::to_value(&config.mm_processor_kwargs).unwrap(),
+        serde_json::from_str::<serde_json::Value>(kwargs).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&config.hf_overrides).unwrap(),
+        serde_json::from_str::<serde_json::Value>(hf).unwrap()
+    );
+
+    // Python's launcher passes the same settings in the bootstrap JSON.
+    let payload = serde_json::json!({"model_tag":"nemotron4",
+        "mm_processor_kwargs":serde_json::from_str::<serde_json::Value>(kwargs).unwrap(),
+        "hf_overrides":serde_json::from_str::<serde_json::Value>(hf).unwrap()});
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "999999",
+        "--output-listener-fd",
+        "999998",
+        "--args-json",
+        &payload.to_string(),
+    ])
+    .unwrap();
+    let Command::Frontend(args) = cli.command else {
+        panic!("expected frontend args")
+    };
+    let bootstrapped = args.into_config();
+    assert_eq!(bootstrapped.mm_processor_kwargs, config.mm_processor_kwargs);
+    assert_eq!(bootstrapped.hf_overrides, config.hf_overrides);
+}
+
+#[test]
+fn mm_processor_kwargs_reject_invalid_or_unsupported_settings() {
+    for kwargs in [
+        "null",
+        "[]",
+        r#"{"size":{"longest_edge":0}}"#,
+        r#"{"size":{"longest_edge":-1}}"#,
+        r#"{"size":{"longest_edge":2048.5}}"#,
+        r#"{"size":{"longest_edge":4294967296}}"#,
+        r#"{"size":{"shortest_edge":2048}}"#,
+        r#"{"size":{"longest_edge":2048},"do_normalize":false}"#,
+    ] {
+        let error = Cli::try_parse_from([
+            "vllm-rs",
+            "serve",
+            "nemotron4",
+            "--mm-processor-kwargs",
+            kwargs,
+        ])
+        .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ValueValidation,
+            "{kwargs}"
+        );
+    }
 }
 
 #[test]
@@ -1736,6 +1830,7 @@ fn serve_args_accept_handshake_aliases() {
                         chat_template: None,
                         default_chat_template_kwargs: None,
                         limit_mm_per_prompt: {},
+                        mm_processor_kwargs: None,
                         lora_modules: [],
                         chat_template_content_format: Auto,
                         enable_log_requests: false,
@@ -1876,6 +1971,9 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
             hf_overrides: HfOverrides(
                 {},
             ),
+            mm_processor_kwargs: MmProcessorKwargs {
+                size: None,
+            },
             generation_config: Auto,
             served_model_name: [],
             listener_mode: BindTcp {
@@ -1971,6 +2069,9 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
             hf_overrides: HfOverrides(
                 {},
             ),
+            mm_processor_kwargs: MmProcessorKwargs {
+                size: None,
+            },
             generation_config: Auto,
             served_model_name: [],
             listener_mode: BindTcp {
@@ -2111,6 +2212,9 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
             hf_overrides: HfOverrides(
                 {},
             ),
+            mm_processor_kwargs: MmProcessorKwargs {
+                size: None,
+            },
             generation_config: Auto,
             served_model_name: [],
             listener_mode: InheritedFd {

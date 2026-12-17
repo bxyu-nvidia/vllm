@@ -66,6 +66,7 @@ impl HfChatBackend {
                 },
                 tokenizer.clone(),
                 options.limit_mm_per_prompt.clone(),
+                &options.mm_processor_kwargs,
             )?
         };
         let multimodal_render_info = resolve_multimodal_render_info(multimodal_model_info.as_ref());
@@ -296,6 +297,7 @@ mod tests {
             LoadModelBackendsOptions {
                 revision: None,
                 hf_overrides: Default::default(),
+                mm_processor_kwargs: Default::default(),
                 generation_config: Default::default(),
                 renderer,
                 language_model_only: false,
