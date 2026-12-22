@@ -11,15 +11,21 @@ when the target itself is shrunk — which is what kept spec-decode archs like
 ("TODO: revert once figuring out OOM in CI").
 """
 
+import copy
 import functools
 from contextlib import nullcontext
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 from transformers import Glm5NextConfig, PreTrainedConfig
 
+from vllm.config.load import LoadConfig
 from vllm.config.parallel import ParallelConfig
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import SpeculativeConfig
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+from vllm.model_executor.model_loader.weight_utils import get_quant_config
 
 
 def _make_hf_config(**kwargs) -> PreTrainedConfig:
@@ -335,3 +341,81 @@ def test_nemotron4_repeated_mtp_accepts_arbitrary_draft_lengths(
         assert config.num_speculative_tokens == draft_length
         assert config.draft_model_config.hf_config.n_predict == checkpoint_depth
         assert config.use_multi_module_mtp() == (not repeated and draft_length > 1)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("model_type", "multimodal_architecture"),
+    [
+        ("nemotron_h", "NemotronH_Super_Omni_Reasoning_V3"),
+        ("nemotron_h_puzzle", "NemotronH_Omni_Reasoning_V3"),
+        ("nemotron4_text", "Nemotron4ForConditionalGeneration"),
+    ],
+)
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("draft_quantization", [None, "fp8_per_tensor"])
+def test_nemotron_mtp_inherits_experts_only_online_quantization(
+    tmp_path: Path,
+    model_type: str,
+    multimodal_architecture: str,
+    wrapped: bool,
+    draft_quantization: str | None,
+) -> None:
+    """MTP must load with the target's online MoE recipe unless overridden."""
+    text_config = _make_hf_config(model_type=model_type, num_nextn_predict_layers=1)
+    hf_config = (
+        _make_hf_config(
+            architectures=[multimodal_architecture], text_config=text_config
+        )
+        if wrapped
+        else text_config
+    )
+    target = MagicMock(
+        model=str(tmp_path),
+        model_weights=None,
+        max_model_len=128,
+        hf_config=hf_config,
+        hf_text_config=text_config,
+        hf_overrides={},
+        quantization="online",
+        quantization_config=QuantizationConfigArgs(moe="fp8_per_channel"),
+    )
+    target.using_transformers_backend.return_value = False
+
+    def make_draft(**kwargs: object) -> MagicMock:
+        draft_hf = SpeculativeConfig.hf_config_override(copy.deepcopy(hf_config))
+        kwargs.update(
+            hf_config=draft_hf, architectures=draft_hf.architectures, max_model_len=128
+        )
+        return MagicMock(**kwargs)
+
+    with patch("vllm.config.speculative.ModelConfig", side_effect=make_draft):
+        spec = SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=5,
+            quantization=draft_quantization,
+            target_model_config=target,
+            target_parallel_config=ParallelConfig(),
+        )
+
+    draft = spec.draft_model_config
+    if draft_quantization is not None:
+        assert draft.quantization == draft_quantization
+        assert draft.quantization_config is None
+        return
+
+    assert draft.quantization == "online"
+    # Exercise the loader call that previously constructed OnlineQuantizationConfig
+    # without its required args, instead of only checking constructor wiring.
+    with patch(
+        "vllm.model_executor.model_loader.weight_utils.get_quantization_config",
+        return_value=OnlineQuantizationConfig,
+    ):
+        quant_config = get_quant_config(draft, LoadConfig())
+    assert isinstance(quant_config, OnlineQuantizationConfig)
+    assert quant_config.args == target.quantization_config
+    assert quant_config.args.linear is None
+    assert quant_config.args.moe == target.quantization_config.moe
+    assert quant_config.args is not target.quantization_config
+    quant_config.args.ignore.append("draft_only")
+    assert target.quantization_config.ignore == []
