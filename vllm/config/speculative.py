@@ -1334,7 +1334,7 @@ class SpeculativeConfig:
                         if self.method == "mtp"
                         and self.quantization == "online"
                         and self.target_model_config.hf_text_config.model_type
-                        == "nemotron4_text"
+                        in ("nemotron4_text", "nemotron_h", "nemotron_h_puzzle")
                         else None
                     ),
                     enforce_eager=self.target_model_config.enforce_eager,

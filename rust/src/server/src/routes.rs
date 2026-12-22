@@ -33,7 +33,7 @@ use axum::{Json, Router};
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
-use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
+use crate::body_limit::request_body_limit;
 use crate::middleware;
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
 use crate::state::AppState;
@@ -205,7 +205,9 @@ fn build_router_with_options(
     let enable_api_key_auth = state.has_api_keys();
     let mut router = router
         .with_state(state.clone())
-        .layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT_BYTES))
+        .layer(DefaultBodyLimit::max(
+            request_body_limit().expect("validated request body limit"),
+        ))
         .layer(middleware::request_runtime_layer(state.clone()))
         .layer(from_fn_with_state(
             state.clone(),

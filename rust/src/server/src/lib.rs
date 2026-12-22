@@ -3,6 +3,7 @@
 
 //! Minimal OpenAI-compatible HTTP server above [`vllm_chat`].
 
+mod body_limit;
 mod config;
 mod error;
 mod grpc;
@@ -88,6 +89,7 @@ async fn build_state(config: &Config) -> Result<Arc<AppState>> {
         LoadModelBackendsOptions {
             revision: config.revision.clone(),
             hf_overrides: config.hf_overrides.clone(),
+            mm_processor_kwargs: config.mm_processor_kwargs.clone(),
             generation_config: config.generation_config,
             renderer: config.renderer,
             language_model_only: config.language_model_only,
@@ -208,6 +210,11 @@ where
         _ = shutdown.cancelled() => return Ok(()),
     };
     let model = state.primary_model_name().to_owned();
+    let body_limit = body_limit::request_body_limit()?;
+    info!(
+        request_body_limit_bytes = body_limit,
+        "frontend request body limit"
+    );
     let app = extend_router(build_router(state.clone()));
 
     info!(model, "starting vLLM server");
@@ -240,10 +247,10 @@ where
             grpc::ControlServiceImpl::new(state.clone())
                 .with_engine_shutdown(config.manages_engine.then(|| shutdown.clone())),
         )
-        .max_decoding_message_size(DEFAULT_REQUEST_BODY_LIMIT_BYTES);
+        .max_decoding_message_size(body_limit);
         let inference_service =
             grpc::InferenceGrpcService::new(grpc::InferenceServiceImpl::new(state.clone()))
-                .max_decoding_message_size(DEFAULT_REQUEST_BODY_LIMIT_BYTES);
+                .max_decoding_message_size(body_limit);
         let svc = TonicServer::builder()
             .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))

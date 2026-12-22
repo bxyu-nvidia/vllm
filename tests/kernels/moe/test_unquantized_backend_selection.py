@@ -450,15 +450,20 @@ def test_select_cuda_deepep_ht_falls_back_from_trtllm(
     "routing_method",
     [RoutingMethodType.Renormalize, RoutingMethodType.MiniMax2],
 )
+@pytest.mark.parametrize(
+    "activation", [MoEActivation.SILU, MoEActivation.RELU2_CLAMP_NO_MUL]
+)
 @pytest.mark.parametrize("moe_backend", ["auto", "flashinfer_trtllm"])
-def test_select_cuda_flashinfer_trtllm_ag_rs_uses_monolithic(
+def test_select_cuda_flashinfer_trtllm_ag_rs_preserves_custom_routing(
     mock_supports_current_device,
     routing_method,
     moe_backend,
+    activation,
 ):
-    """Test AG/RS stays on BF16 TRTLLM monolithic when TRTLLM is supported."""
+    """NT4 uses modular custom routing; other activations keep the fused router."""
     with (
         patch.object(current_platform, "is_cuda", return_value=True),
+        patch.object(current_platform, "is_cuda_alike", return_value=True),
         patch.object(current_platform, "is_rocm", return_value=False),
         patch.object(current_platform, "is_cpu", return_value=False),
         patch.object(current_platform, "is_xpu", return_value=False),
@@ -468,7 +473,9 @@ def test_select_cuda_flashinfer_trtllm_ag_rs_uses_monolithic(
             current_platform, "is_device_capability_family", return_value=False
         ),
     ):
-        moe_config = make_dummy_moe_config(num_experts=4, num_local_experts=2)
+        moe_config = make_dummy_moe_config(
+            num_experts=4, num_local_experts=2, activation=activation
+        )
         moe_config.moe_backend = moe_backend
         moe_config.routing_method = routing_method
         moe_config.moe_parallel_config.use_ep = True
@@ -482,7 +489,11 @@ def test_select_cuda_flashinfer_trtllm_ag_rs_uses_monolithic(
 
         assert selected_backend == UnquantizedMoeBackend.FLASHINFER_TRTLLM
         assert experts_cls is not None
-        assert experts_cls.__name__ == "TrtLlmBf16ExpertsMonolithic"
+        assert experts_cls.__name__ == (
+            "TrtLlmBf16ExpertsModular"
+            if activation == MoEActivation.RELU2_CLAMP_NO_MUL
+            else "TrtLlmBf16ExpertsMonolithic"
+        )
 
 
 @patch(
@@ -580,3 +591,91 @@ def test_select_explicit_triton_backend(is_lora_enabled):
 
     assert selected_backend == UnquantizedMoeBackend.TRITON
     assert experts_cls is not None
+
+
+@pytest.mark.parametrize("backend", ["trtllm", "prims"])
+@pytest.mark.parametrize("clamp", [None, 0.5])
+def test_nt4_bf16_clamp_and_resident_weight_forwarding(monkeypatch, backend, clamp):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+    from vllm.model_executor.layers.fused_moe.experts import trtllm_bf16_moe as module
+    from vllm.model_executor.layers.fused_moe.experts.prims_bf16_moe import (
+        PrimsBf16Experts,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
+        TrtLlmBf16ExpertsModular,
+    )
+
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    # Mock only the external kernel API; execute the actual adapter on CPU.
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.fused_moe",
+        SimpleNamespace(WeightLayout=SimpleNamespace(BlockMajorK=2)),
+    )
+    monkeypatch.setattr(
+        module, "activation_to_flashinfer_int", lambda activation: activation
+    )
+
+    config = make_dummy_moe_config(
+        num_experts=4,
+        num_local_experts=4,
+        hidden_dim=128,
+        intermediate_size=128,
+        activation=MoEActivation.RELU2_CLAMP_NO_MUL,
+    )
+    config.device = "cpu"
+    config.activation_clamp_value = clamp
+    cls = PrimsBf16Experts if backend == "prims" else TrtLlmBf16ExpertsModular
+    experts = cls(config, FusedMoEQuantConfig.make(None))
+    layer = torch.nn.Module()
+    layer.w13_weight = torch.nn.Parameter(torch.zeros(1, 128, 128))
+    layer.w2_weight = torch.nn.Parameter(torch.zeros(1, 128, 128))
+    layer.dwdp_manager = SimpleNamespace(merge_free=True)
+    layer.dwdp_expert_range = (2, 3)
+    experts.process_weights_after_loading(layer)
+    torch.testing.assert_close(
+        layer.gemm1_clamp_limit,
+        torch.full((4,), 0.0 if clamp is None else clamp),
+    )
+    assert experts.gemm1_clamp_limit is layer.gemm1_clamp_limit
+    if backend == "prims":
+        # One resident expert still executes against four clamp entries.
+        assert experts._resident_expert_offset == 2
+        assert experts._resident_weights[0].data_ptr() == layer.w13_weight.data_ptr()
+
+    captured = {}
+
+    def routed(**kwargs):
+        captured.update(kwargs)
+        return torch.ones_like(kwargs["hidden_states"])
+
+    monkeypatch.setattr(experts, "_routed_moe", routed)
+    ids = torch.tensor([[0, 2]], dtype=torch.int64)
+    weights = torch.tensor([[0.123456, 0.876544]], dtype=torch.float32)
+    output = torch.empty(1, 128, dtype=torch.bfloat16)
+    experts.apply(
+        output=output,
+        hidden_states=torch.zeros_like(output),
+        w1=torch.zeros(4, 128, 128, dtype=torch.bfloat16),
+        w2=torch.zeros(4, 128, 128, dtype=torch.bfloat16),
+        topk_weights=weights,
+        topk_ids=ids,
+        activation=MoEActivation.RELU2_CLAMP_NO_MUL,
+        global_num_experts=4,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=torch.empty(0),
+        workspace2=torch.empty(0),
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    assert captured["topk_ids"][1] is weights
+    assert captured["topk_ids"][0].dtype == torch.int32
+    assert captured["gemm1_clamp_limit"] is layer.gemm1_clamp_limit
+    assert captured["do_finalize"]
+    assert captured["activation_type"] == MoEActivation.RELU2_CLAMP_NO_MUL
+    torch.testing.assert_close(output, torch.ones_like(output))

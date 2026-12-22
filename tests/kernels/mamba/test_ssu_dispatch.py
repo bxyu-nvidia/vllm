@@ -669,3 +669,88 @@ def test_replayssm_migration_tables_keep_padded_slots_and_shared_trackers():
     ]
     assert tables.slot_strides.tolist() == [102, 4, 4, 102]
     assert tables.slot_sizes.tolist() == [34, 4, 4, 34]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("physical_blocks", [32, 1024])
+def test_live_replayssm_history_size_is_independent_of_cache_capacity(physical_blocks):
+    from vllm.v1.core.kv_cache_utils import (
+        get_replayssm_fixed_bytes,
+        get_replayssm_ring_layout,
+    )
+
+    spec = MambaSpec(
+        block_size=16,
+        shapes=((2, 64, 128),),
+        dtypes=(torch.float32,),
+        replayssm_shapes=((19, 64),),
+        replayssm_dtypes=(torch.bfloat16,),
+        replayssm_pool_size=3,
+    )
+    groups = [KVCacheGroupSpec(["a", "b"], spec), KVCacheGroupSpec(["c"], spec)]
+    config = KVCacheConfig(
+        num_blocks=physical_blocks, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    caches = allocate_replayssm_caches(config, torch.device("cpu"))
+    assert get_replayssm_fixed_bytes(groups) == 3 * 3 * 19 * 64 * 2
+    # Only two cursors and one lookup index per group grow with physical slots.
+    assert get_replayssm_ring_layout(groups) == (0, {}, 2 * 3 * 4)
+    assert sum(x[0].nbytes for x in caches.values()) == get_replayssm_fixed_bytes(
+        groups
+    )
+    for name in ("a", "b", "c"):
+        assert caches[name][0].shape == (3, 19, 64)
+    # Every layer/group has simultaneous live requests; histories cannot alias.
+    assert len({x[0].data_ptr() for x in caches.values()}) == 3
+
+    from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
+    from vllm.v1.kv_cache_interface import KVCacheLayout
+
+    allocator_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=0,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
+        ),
+    )
+    fixed = get_replayssm_fixed_bytes(groups)
+    per_block = 2 * spec.page_size_bytes + 24
+    budget = fixed + physical_blocks * per_block + 17
+    allocated = get_kv_cache_config_from_groups(allocator_config, groups, budget)
+    assert allocated.num_blocks == physical_blocks
+    assert fixed + (allocated.num_blocks + 1) * per_block > budget
+    with pytest.raises(ValueError, match="Insufficient cache budget"):
+        get_kv_cache_config_from_groups(allocator_config, groups, fixed - 1)
+
+    # Graph-memory profiling requests explicit blocks with available_memory=0.
+    allocator_config.cache_config.num_gpu_blocks_override = physical_blocks
+    profiling = get_kv_cache_config_from_groups(allocator_config, groups, 0)
+    assert profiling.num_blocks == physical_blocks
+    assert profiling.kv_cache_tensors == allocated.kv_cache_tensors
+
+
+@pytest.mark.cpu_test
+def test_live_replayssm_request_ownership_survives_pause_and_reorder(monkeypatch):
+    from vllm.model_executor.layers.mamba.ops.ssu_dispatch import ReplaySSMModelContext
+
+    monkeypatch.setattr("vllm.utils.torch_utils.is_pin_memory_available", lambda: False)
+    group = SimpleNamespace(
+        history_slots=torch.empty(32, dtype=torch.int32),
+        ring_start=torch.zeros(32, dtype=torch.int32),
+        mixers=[SimpleNamespace(replayssm_cache=(torch.empty(3, 19, 64),))],
+    )
+    model = ReplaySSMModelContext([group])
+    first = model.assign_history_slots(["a", "b"], set()).tolist()
+    assert model.assign_history_slots(["b", "a"], {"a", "b"}).tolist() == first[::-1]
+    # A paused request retains its history while a third request joins.
+    model.assign_history_slots(["b", "c"], {"a", "b"})
+    assert model.history_owners["a"] == first[0]
+    assert len(set(model.history_owners.values())) == 3
+    # A finished/preempted request releases its history; a cached prefix does
+    # not keep it alive. The new request starts from canonical context instead.
+    assigned = model.assign_history_slots(["a", "c", "d"], {"a", "c"}).tolist()
+    assert assigned[0] == first[0]
+    assert assigned[2] == first[1]
+    with pytest.raises(RuntimeError, match="history pool exhausted"):
+        model.assign_history_slots(["e"], {"a", "c", "d"})

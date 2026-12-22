@@ -64,6 +64,7 @@ async fn main() -> Result<()> {
         model: args.model,
         revision: None,
         hf_overrides: Default::default(),
+        mm_processor_kwargs: Default::default(),
         generation_config: Default::default(),
         served_model_name: vec![],
         listener_mode: HttpListenerMode::BindTcp {

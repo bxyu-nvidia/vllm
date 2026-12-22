@@ -732,9 +732,9 @@ class Worker(WorkerBase):
             )
 
         self.total_consumed = profile_result.total_consumed
-        self.peak_activation_memory = (
-            profile_result.transient_peak_headroom + cudagraph_memory_estimate_applied
-        )
+        # Keep activations separate: the post-capture budget uses actual graph
+        # memory instead of the estimate reserved for the initial allocation.
+        self.peak_activation_memory = profile_result.transient_peak_headroom
         self.cudagraph_memory_estimate = cudagraph_memory_estimate
 
         self.available_kv_cache_memory_bytes = (
@@ -991,13 +991,8 @@ class Worker(WorkerBase):
         if self.cache_config.kv_cache_memory_bytes is None and hasattr(
             self, "peak_activation_memory"
         ):
-            # Suggests optimal kv cache memory size if we rely on
-            # memory_profiling to guess the kv cache memory size which
-            # provides peak_activation_memory and a few other memory
-            # consumption. `memory_profiling` does not consider
-            # CUDAGraph memory size and may not utilize all gpu memory.
-            # Users may want fine-grained control to specify kv cache
-            # memory size.
+            # Recompute the suggested and persisted KV-cache budget using
+            # actual captured graph memory, replacing the profiling estimate.
 
             # empirically observed that the memory profiling may
             # slightly underestimate the memory consumption.

@@ -247,6 +247,7 @@ class MambaHybridModelState(DefaultModelState):
                 dst_cols=self._mamba_state_idx_gpu,
                 initial_state_cols=self._mamba_initial_state_idx_gpu,
                 num_reqs=num_reqs,
+                request_history_slots=input_batch.idx_mapping,
             )
             replayssm.reset_new_slots(
                 idx_mapping=input_batch.idx_mapping,

@@ -13,7 +13,7 @@ use thiserror_ext::AsReport as _;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_text::TextRequest;
 
-use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
+use crate::body_limit::request_body_limit;
 use crate::error::{ApiError, text_submit_error};
 use crate::lora::LoraModelResolution;
 use crate::render::RenderState;
@@ -35,7 +35,9 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
         .route("/v1/chat/completions/render", post(render_chat))
         .route("/v1/completions/render", post(render_completion))
         .with_state(state)
-        .layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT_BYTES))
+        .layer(DefaultBodyLimit::max(
+            request_body_limit().expect("validated request body limit"),
+        ))
 }
 
 async fn health() -> StatusCode {

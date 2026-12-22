@@ -253,11 +253,14 @@ if TYPE_CHECKING:
     VLLM_ENFORCE_STRICT_TOOL_CALLING: bool = True
     VLLM_MQ_MAX_CHUNK_BYTES_MB: int = 16
     VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: int = 300
+    VLLM_WORKER_STALL_DUMP_TIMEOUT_SECONDS: float = 60.0
+    VLLM_WORKER_STALL_DUMP_DIR: str | None = None
     VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS: int = 5
     VLLM_KV_CACHE_LAYOUT: (
         Literal["LBNHC", "LBHNC", "LHBNC", "NHD", "HND", "BLHNC", "BLNHC", "BHLNC"]
         | None
     ) = None
+    VLLM_GDP_REPLAY_HIDDEN_INPUTS: bool = False
     VLLM_SSM_CONV_STATE_LAYOUT: Literal["SD", "DS"] | None = None
     VLLM_COMPUTE_NANS_IN_LOGITS: bool = False
     VLLM_RAISE_ON_LOGIT_NANS: bool = False
@@ -1891,6 +1894,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": lambda: int(
         os.getenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "300")
     ),
+    # One-shot worker stacks and Linux I/O/memory diagnostics on a model RPC
+    # stall. Zero disables collection; this does not change the RPC deadline.
+    "VLLM_WORKER_STALL_DUMP_TIMEOUT_SECONDS": lambda: float(
+        os.getenv("VLLM_WORKER_STALL_DUMP_TIMEOUT_SECONDS", "60")
+    ),
+    # Optional persistent directory. Collection always happens in /tmp first;
+    # a background copy cannot block inference on a shared filesystem stall.
+    "VLLM_WORKER_STALL_DUMP_DIR": lambda: os.getenv("VLLM_WORKER_STALL_DUMP_DIR"),
     # Timeout in seconds for engine and worker process shutdown
     "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS": lambda: int(
         os.getenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "5")
@@ -1908,6 +1919,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_KV_CACHE_LAYOUT",
         None,
         ["LBNHC", "LBHNC", "LHBNC", "NHD", "HND", "BLHNC", "BLNHC", "BHLNC"],
+    ),
+    # GDP replay stores BF16 projection inputs instead of projected K/V.
+    "VLLM_GDP_REPLAY_HIDDEN_INPUTS": lambda: (
+        os.getenv("VLLM_GDP_REPLAY_HIDDEN_INPUTS", "0").lower() in ("1", "true")
     ),
     # SSM conv state layout used for Mamba models.
     # - SD: (state_len, dim) — dim contiguous (default)
@@ -2395,6 +2410,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_DP_MASTER_IP",
         "VLLM_DP_MASTER_PORT",
         "VLLM_NIXL_SIDE_CHANNEL_HOST",
+        # Mooncake placement changes across allocations, not model computation.
+        "MOONCAKE_PREFERRED_SEGMENT",
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
         "VLLM_MODEL_REDIRECT_PATH",
         "VLLM_HOST_IP",
@@ -2420,7 +2437,10 @@ def compile_factors() -> dict[str, object]:
         "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR",
         "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS",
         "VLLM_HTTP_TIMEOUT_KEEP_ALIVE",
+        "VLLM_ENGINE_READY_TIMEOUT_S",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
+        "VLLM_WORKER_STALL_DUMP_TIMEOUT_SECONDS",
+        "VLLM_WORKER_STALL_DUMP_DIR",
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         "VLLM_IMAGE_FETCH_TIMEOUT",

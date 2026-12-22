@@ -94,6 +94,7 @@ impl ManagedEngineArgs {
         handshake_port: u16,
         limit_mm_per_prompt: Option<String>,
         hf_overrides: Option<String>,
+        mm_processor_kwargs: Option<String>,
     ) -> ManagedEngineConfig {
         let mut python_args = self.python_args;
         // Manually forward some args to the Python engine.
@@ -140,6 +141,11 @@ impl ManagedEngineArgs {
         if let Some(hf_overrides) = hf_overrides {
             python_args.push("--hf-overrides".to_string());
             python_args.push(hf_overrides);
+        }
+
+        if let Some(mm_processor_kwargs) = mm_processor_kwargs {
+            python_args.push("--mm-processor-kwargs".to_string());
+            python_args.push(mm_processor_kwargs);
         }
 
         ManagedEngineConfig {
