@@ -86,6 +86,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.l2norm import USE_DEFAULT_FLA_NORM
@@ -495,6 +496,7 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
                 4,
             ):
                 raise ValueError("Hidden GDP replay requires K128/V64/conv4")
+            assert model_config is not None
             if model_config.dtype != torch.bfloat16:
                 raise ValueError("Hidden GDP replay requires BF16 projection inputs")
             if self.num_groups != self.num_heads:
@@ -541,6 +543,7 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
     @property
     def replayssm_commit_first_token(self) -> bool:
         """Native W0 can retain the first, unconditionally accepted input token."""
+        assert self.model_config is not None
         state = self.kv_cache[1]
         return (
             self.use_replayssm
@@ -586,6 +589,7 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         spec = super().get_kv_cache_spec(vllm_config)
         if self.use_replayssm and isinstance(spec, MambaSpec):
+            assert self.cache_config is not None
             return replace(
                 spec,
                 # cuDNN exports only the final state. Preserve ordinary GDP's
@@ -869,6 +873,7 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
             output_final_state=True,
             cu_seqlens=cu,
             cu_seqlens_cpu=metadata.prefill_cu_cpu,
+            backend="cake" if current_platform.is_device_capability(90) else "auto",
             use_qk_l2norm_in_kernel=False,
             output=output,
         )
@@ -1257,6 +1262,7 @@ class Nemotron4GDPMixer(nn.Module, MambaBase):
                 cu_seqlens=query_start_loc,
                 use_qk_l2norm_in_kernel=False,  # q/k are normalised above
                 output=out,
+                backend="cake" if current_platform.is_device_capability(90) else "auto",
             )
             ssm_state[state_indices] = last_state.to(ssm_state.dtype)
             return core_out
@@ -2211,7 +2217,10 @@ class Nemotron4ForCausalLM(
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: VllmConfig
-    ) -> tuple[tuple[int, ...], ...]:
+    ) -> (
+        tuple[tuple[int, int], tuple[int, int, int]]
+        | tuple[tuple[int, int], tuple[int, int, int], tuple[int, int]]
+    ):
         config = vllm_config.model_config.hf_text_config
         result = MambaStateShapeCalculator.gated_delta_product_state_shape(
             vllm_config.parallel_config.tensor_parallel_size,

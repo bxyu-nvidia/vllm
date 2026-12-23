@@ -761,6 +761,8 @@ def test_gdp_cached_speculation_matches_accepted_sequence(
         # Ordinary GDP's scheduler ends the first chunk at the reusable
         # boundary. The suffix must not change that cached canonical state.
         if history_pool:
+            assert history_indices is not None
+            assert mixer._replayssm_history_slots is not None
             mixer._replayssm_history_slots[1] = history_indices[0]
         prefill = metadata([16, 7], [16, 7], [True, True])
         result = run(
@@ -1055,3 +1057,78 @@ def test_gdp_replay_history_layout_participates_in_config_hash(
     monkeypatch.setenv("VLLM_GDP_REPLAY_HIDDEN_INPUTS", "1")
     hidden = vc.compute_hash()
     assert (projected != hidden) == enabled
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("capability", [90, 100, 103])
+@pytest.mark.parametrize("replay", [False, True])
+def test_gdp_prefill_routes_hopper_and_commits_state(monkeypatch, capability, replay):
+    """Hopper avoids cuDNN in both paths, preserving fresh/resumed state slots."""
+    import sys
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models import nemotron4
+
+    monkeypatch.setattr(
+        nemotron4.current_platform, "is_device_capability", lambda cc: cc == capability
+    )
+    monkeypatch.setattr(nemotron4, "USE_DEFAULT_FLA_NORM", True)
+    monkeypatch.setattr(nemotron4, "causal_conv1d_fn", lambda x, *a, **kw: x)
+    q = torch.zeros(3, 2, 128)
+    k = torch.zeros(3, 3, 2, 128)
+    v = torch.zeros(3, 3, 2, 64)
+    output = torch.empty_like(v[:, 0])
+    state = torch.full((4, 2, 64, 128), 7.0)
+    slots = torch.tensor([3, 1])
+    has_initial = torch.tensor([True, False])
+    cu = torch.tensor([0, 1, 3], dtype=torch.int32)
+
+    def prefill(**kwargs):
+        assert kwargs.get("backend", "auto") == ("cake" if capability == 90 else "auto")
+        assert kwargs["output_final_state"] is True
+        assert kwargs["use_qk_l2norm_in_kernel"] is False
+        torch.testing.assert_close(kwargs["cu_seqlens"], cu)
+        if replay:
+            assert kwargs["cu_seqlens_cpu"] is cu
+        torch.testing.assert_close(kwargs["initial_state"][0], state[3])
+        assert kwargs["initial_state"][1].count_nonzero() == 0
+        return kwargs["output"].fill_(5), kwargs["initial_state"] + 1
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.gdp_prefill",
+        SimpleNamespace(chunk_gated_delta_product=prefill),
+    )
+    mixer = SimpleNamespace(
+        use_hidden_replayssm=False,
+        kv_cache=(None, state),
+        activation="silu",
+        num_heads=2,
+        num_householder=3,
+        A_log=torch.zeros(2),
+        dt_bias=torch.zeros(2),
+        _split_heads=lambda *a, **kw: (v, k, q),
+    )
+    metadata = SimpleNamespace(
+        num_prefills=2,
+        state_indices_tensor_p=slots,
+        has_initial_states_p=has_initial,
+        query_start_loc_p=cu,
+        prefill_cu_cpu=cu,
+        non_spec_state_indices_tensor=slots,
+        non_spec_query_start_loc=cu,
+        has_initial_state=has_initial,
+    )
+    mixed, b, a = torch.zeros(3, 1), torch.zeros(3, 6), torch.zeros(3, 2)
+    if replay:
+        nemotron4.Nemotron4GDPMixer._prefill_replayssm(
+            mixer, metadata, mixed, b, a, None, None, output
+        )
+    else:
+        result = nemotron4.Nemotron4GDPMixer._non_spec_branch(
+            mixer, metadata, mixed, b, a, None, None, state, output
+        )
+        assert result is output
+    torch.testing.assert_close(output, torch.full_like(output, 5))
+    # Only the selected slots change, with fresh state reset before the update.
+    torch.testing.assert_close(state[:, 0, 0, 0], torch.tensor([7.0, 1.0, 7.0, 8.0]))
