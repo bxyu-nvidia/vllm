@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -106,7 +108,23 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
                 device=self.device,
             )
 
-        self.gemm1_clamp_limit = _per_expert(quant_config.gemm1_clamp_limit)
+        clamp = quant_config.gemm1_clamp_limit
+        if moe_config.activation == MoEActivation.RELU2_CLAMP_NO_MUL:
+            if (
+                not quant_config.use_fp8_w8a8
+                or moe_config.in_dtype != torch.bfloat16
+                or moe_config.has_bias
+            ):
+                raise ValueError(
+                    "NT4 CUTLASS experts require FP8 weights, BF16 inputs, and no bias"
+                )
+            clamp = moe_config.activation_clamp_value
+            if clamp is not None and (not math.isfinite(clamp) or clamp <= 0):
+                raise ValueError("activation_clamp_value must be positive and finite")
+            # FlashInfer uses zero to disable clamping, while retaining NT4's
+            # BF16 rounding and routing-before-FC2 quantization semantics.
+            clamp = 0.0 if clamp is None else clamp
+        self.gemm1_clamp_limit = _per_expert(clamp)
         self.gemm1_alpha = _per_expert(quant_config.gemm1_alpha)
         self.gemm1_beta = _per_expert(quant_config.gemm1_beta)
 
@@ -181,11 +199,34 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         )
 
     @staticmethod
+    def is_supported_config(
+        cls: type[mk.FusedMoEExperts],
+        moe_config: mk.FusedMoEConfig,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+        activation_format: mk.FusedMoEActivationFormat,
+    ) -> tuple[bool, str | None]:
+        if moe_config.activation == MoEActivation.RELU2_CLAMP_NO_MUL and (
+            (weight_key, activation_key)
+            not in (
+                (kFp8Static128BlockSym, kFp8Dynamic128Sym),
+                (kFp8StaticTensorSym, kFp8StaticTensorSym),
+            )
+            or moe_config.in_dtype != torch.bfloat16
+            or moe_config.has_bias
+        ):
+            return False, "NT4 CUTLASS requires bias-free FP8 experts with BF16 inputs"
+        return mk.FusedMoEExperts.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
+
+    @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation in [
             MoEActivation.SILU,
             MoEActivation.GELU_TANH,
             MoEActivation.RELU2_NO_MUL,
+            MoEActivation.RELU2_CLAMP_NO_MUL,
             MoEActivation.SWIGLUOAI,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
         ]
@@ -268,7 +309,13 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         swiglu_alpha = None
         swiglu_beta = None
         swiglu_limit = None
-        if activation == MoEActivation.SILU:
+        if activation == MoEActivation.RELU2_CLAMP_NO_MUL:
+            if apply_router_weight_on_input:
+                raise ValueError(
+                    "NT4 routing weights must be applied after ReLU squared"
+                )
+            swiglu_limit = self.gemm1_clamp_limit
+        elif activation == MoEActivation.SILU:
             swiglu_limit = self.gemm1_clamp_limit
         elif activation in (
             MoEActivation.SWIGLUOAI,
