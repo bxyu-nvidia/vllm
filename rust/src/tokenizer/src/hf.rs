@@ -19,9 +19,11 @@ use tracing::{info, warn};
 
 use crate::byte_level_decode::decode_byte_level;
 use crate::hf::added_tokens::load_tokenizer_json_with_extra_tokens;
+use crate::hf::fallback::HfFallback;
 use crate::{Result, Tokenizer};
 
 mod added_tokens;
+mod fallback;
 
 static EMPTY_HF_ADDED_VOCABULARY: LazyLock<AddedVocabulary> = LazyLock::new(AddedVocabulary::new);
 
@@ -144,9 +146,13 @@ fn encode_fastokens_ordinary(
 ///
 /// This tries to load with `fastokens` first for better performance, then falls
 /// back to HuggingFace's `tokenizers` if the former fails (e.g. due to
-/// unsupported tokenizer features or file formats).
+/// unsupported tokenizer features or file formats). Runtime PCRE2 JIT stack
+/// exhaustion retries only the affected encoding with the same configuration
+/// through HuggingFace tokenizers. Long right-aligned digit runs also use that
+/// path to avoid incorrect parallel regex chunk boundaries.
 pub struct HuggingFaceTokenizer {
     backend: Backend,
+    hf_fallback: Option<HfFallback>,
     special_token_ids: Arc<[u32]>,
     added_vocab: Box<[(String, u32)]>,
     vocab_size: usize,
@@ -178,6 +184,7 @@ impl HuggingFaceTokenizer {
         let vocab_size = tokenizer.get_vocab_size(true);
         Self {
             backend: Backend::Hf(Box::new(tokenizer)),
+            hf_fallback: None,
             special_token_ids,
             added_vocab,
             vocab_size,
@@ -216,9 +223,21 @@ impl HuggingFaceTokenizer {
         };
         Self {
             backend,
+            hf_fallback: None,
             special_token_ids,
             added_vocab,
             vocab_size,
+        }
+    }
+
+    fn recover_fastokens_encoding(
+        &self,
+        error: fastokens::Error,
+        encode: impl FnOnce(&HfTokenizer) -> tokenizers::Result<Vec<u32>>,
+    ) -> Result<Vec<u32>> {
+        match &self.hf_fallback {
+            Some(fallback) => fallback.recover(error, encode),
+            None => Err(tokenizer_error!("encoding failed: {}", error.as_report())),
         }
     }
 
@@ -226,9 +245,12 @@ impl HuggingFaceTokenizer {
     pub fn new_fastokens(path: &Path) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with fastokens");
         let tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
+        let fallback = HfFallback::new(&tokenizer_json)?;
         let t = FastokensTokenizer::from_json(tokenizer_json)
             .map_err(|error| tokenizer_error!("failed to load tokenizer: {}", error.as_report()))?;
-        Ok(Self::from_fastokens_backend(t))
+        let mut tokenizer = Self::from_fastokens_backend(t);
+        tokenizer.hf_fallback = Some(fallback);
+        Ok(tokenizer)
     }
 
     /// Load from `tokenizer.json` with Hugging Face `tokenizers`.
@@ -258,6 +280,15 @@ impl HuggingFaceTokenizer {
 
 impl Tokenizer for HuggingFaceTokenizer {
     fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+        if let Some(fallback) =
+            self.hf_fallback.as_ref().filter(|f| f.needs_reference_encoding(text))
+        {
+            return fallback.encode("long right-aligned digit run", |tokenizer| {
+                tokenizer
+                    .encode(text, add_special_tokens)
+                    .map(|encoding| encoding.get_ids().to_vec())
+            });
+        }
         match &self.backend {
             Backend::Hf(t) => {
                 let encoding = t
@@ -265,19 +296,35 @@ impl Tokenizer for HuggingFaceTokenizer {
                     .map_err(|error| tokenizer_error!("encoding failed: {}", error.as_report()))?;
                 Ok(encoding.get_ids().to_vec())
             }
-            Backend::Fastokens(t) | Backend::FastokensByteLevel(t) => t
-                .encode_with_special_tokens(text, add_special_tokens)
-                .map_err(|error| tokenizer_error!("encoding failed: {}", error.as_report())),
+            Backend::Fastokens(t) | Backend::FastokensByteLevel(t) => {
+                t.encode_with_special_tokens(text, add_special_tokens).or_else(|error| {
+                    self.recover_fastokens_encoding(error, |tokenizer| {
+                        tokenizer
+                            .encode(text, add_special_tokens)
+                            .map(|encoding| encoding.get_ids().to_vec())
+                    })
+                })
+            }
         }
     }
 
     fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
+        if let Some(fallback) =
+            self.hf_fallback.as_ref().filter(|f| f.needs_reference_encoding(text))
+        {
+            return fallback.encode("long right-aligned digit run", |tokenizer| {
+                encode_hf_ordinary(tokenizer, text)
+            });
+        }
         match &self.backend {
             Backend::Hf(tokenizer) => encode_hf_ordinary(tokenizer, text)
                 .map_err(|error| tokenizer_error!("encoding failed: {}", error.as_report())),
             Backend::Fastokens(tokenizer) | Backend::FastokensByteLevel(tokenizer) => {
-                encode_fastokens_ordinary(tokenizer, text)
-                    .map_err(|error| tokenizer_error!("encoding failed: {}", error.as_report()))
+                encode_fastokens_ordinary(tokenizer, text).or_else(|error| {
+                    self.recover_fastokens_encoding(error, |tokenizer| {
+                        encode_hf_ordinary(tokenizer, text)
+                    })
+                })
             }
         }
     }
@@ -536,6 +583,89 @@ mod tests {
                     .len(),
                 24,
                 "HF post-processing must retain configured truncation",
+            );
+        }
+    }
+
+    #[test]
+    fn jit_stack_overflow_falls_back_without_changing_token_ids() {
+        if !pcre2::is_jit_available() {
+            eprintln!("PCRE2 was built without JIT; stack-overflow reproduction requires JIT");
+            return;
+        }
+        let mut value = ordinary_test_tokenizer_json(true, true);
+        value["truncation"] = Value::Null;
+        // This non-numeric lookahead exercises recovery after an actual JIT error.
+        value["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] =
+            json!(r"a{1,3}(?=(?:a{3})*(?!a))|a{1,2}|\S+|\s+");
+        let dir = tempdir().expect("create temp dir");
+        let path = write_tokenizer_json(dir.path(), "tokenizer.json", &value);
+        let text = format!(
+            "{} {SPECIAL_TOKEN} Cafe\u{301} {REGULAR_TOKEN}",
+            "a".repeat(12_288)
+        );
+        let raw = fastokens::Tokenizer::from_file(&path).unwrap();
+        let error = raw.encode(&text).expect_err("raw Fastokens must hit the JIT stack limit");
+        assert!(format!("{error}").contains("JIT stack limit reached"));
+
+        let wrapper = HuggingFaceTokenizer::new(&path).unwrap();
+        let hf = HuggingFaceTokenizer::new_hf(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // Concurrent failures must initialize the fallback once without filesystem I/O.
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert_eq!(
+                        wrapper.encode_ordinary(&text).unwrap(),
+                        hf.encode_ordinary(&text).unwrap()
+                    );
+                });
+            }
+        });
+        for add_special_tokens in [false, true] {
+            assert_eq!(
+                wrapper.encode(&text, add_special_tokens).unwrap(),
+                hf.encode(&text, add_special_tokens).unwrap(),
+            );
+        }
+        let ordinary = wrapper.encode_ordinary(&text).unwrap();
+        assert_eq!(ordinary, hf.encode_ordinary(&text).unwrap());
+        assert!(
+            !ordinary.contains(&257),
+            "literal special-token text must stay ordinary"
+        );
+        assert!(wrapper.encode(&text, false).unwrap().contains(&257));
+        assert_eq!(
+            wrapper.encode("hello", false).unwrap(),
+            hf.encode("hello", false).unwrap()
+        );
+    }
+
+    #[test]
+    fn long_right_aligned_digits_match_hf_across_parallel_chunks() {
+        let mut value = ordinary_test_tokenizer_json(true, true);
+        value["truncation"] = Value::Null;
+        value["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] =
+            json!(r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}|\S+|\s+");
+        // Merges make a different digit grouping observable in the token IDs.
+        value["model"]["vocab"]["11"] = json!(258);
+        value["model"]["vocab"]["111"] = json!(259);
+        value["model"]["merges"] = json!([["1", "1"], ["11", "1"]]);
+        let dir = tempdir().unwrap();
+        let path = write_tokenizer_json(dir.path(), "tokenizer.json", &value);
+        let wrapper = HuggingFaceTokenizer::new(&path).unwrap();
+        let hf = HuggingFaceTokenizer::new_hf(&path).unwrap();
+        for length in [1023, 1024, 12_288, 16_384, 16_385] {
+            let text = format!("{} {SPECIAL_TOKEN}", "1".repeat(length));
+            for special in [false, true] {
+                assert_eq!(
+                    wrapper.encode(&text, special).unwrap(),
+                    hf.encode(&text, special).unwrap()
+                );
+            }
+            assert_eq!(
+                wrapper.encode_ordinary(&text).unwrap(),
+                hf.encode_ordinary(&text).unwrap()
             );
         }
     }

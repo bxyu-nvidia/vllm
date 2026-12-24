@@ -6059,6 +6059,7 @@ dependencies = [
  "criterion",
  "fastokens",
  "hf-hub",
+ "pcre2",
  "reqwest 0.12.28",
  "riptoken",
  "rustc-hash 1.1.0",
