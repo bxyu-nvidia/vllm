@@ -11,7 +11,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import (
         FusedMoEQuantConfig,
     )
-    from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
@@ -25,6 +24,7 @@ from vllm.model_executor.kernels.linear.scaled_mm import (
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+    Fp8MoeBackend,
     select_fp8_moe_backend,
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -57,6 +57,7 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     cutlass_fp8_supported,
 )
 from vllm.model_executor.model_loader.reload.layerwise import (
+    get_layerwise_info,
     initialize_online_processing,
 )
 from vllm.model_executor.parameter import ModelWeightParameter
@@ -564,6 +565,18 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
         replace_parameter(layer, f"w13_{self.weight_scale_name}", w13_scale)
         replace_parameter(layer, f"w2_{self.weight_scale_name}", w2_scale)
 
+        if (
+            self.fp8_backend == Fp8MoeBackend.FLASHINFER_CUTLASS
+            and self.weight_block_size == [128, 128]
+            and self.moe_kernel is not None
+            and get_layerwise_info(layer).kernel_tensors is not None
+        ):
+            # Layerwise reload copies the new weights/scales into the original
+            # storage after this call. Keep the kernel bound to that storage:
+            # rebuilding would lose captured routing and activation buffers and
+            # retain references to the temporary scale parameters above.
+            return
+
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         if self.moe_quant_config:
             assert self.experts_cls is not None
@@ -676,6 +689,29 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
             moe=moe,
         )
 
+    def finalize_weight_reload(self, layer: Module) -> None:
+        """Rebind CUTLASS block scales after layerwise storage restoration.
+
+        Retain the kernel and its activation buffers because CUDA graphs and
+        route capture may reference them. This path does not support backends
+        with transformed or derived scale tensors.
+        """
+        if self.fp8_backend != Fp8MoeBackend.FLASHINFER_CUTLASS:
+            raise RuntimeError(
+                "Online block FP8 managed refit requires FlashInfer CUTLASS"
+            )
+        if self.moe_kernel is None or self.moe_quant_config is None:
+            raise RuntimeError(
+                "Online block FP8 refit requires an initialized MoE kernel"
+            )
+        config = self.moe_quant_config
+        config._w1.scale = layer.w13_weight_scale_inv
+        config._w2.scale = layer.w2_weight_scale_inv
+        config._a1.scale = layer.w13_input_scale
+        config._a2.scale = layer.w2_input_scale
+        config._w1.bias = getattr(layer, "w13_bias", None)
+        config._w2.bias = getattr(layer, "w2_bias", None)
+
     def maybe_roundup_sizes(
         self,
         hidden_size: int,
@@ -775,8 +811,6 @@ class Fp8PtpcOnlineMoEMethod(_Fp8OnlineMoEBase):
         *,
         moe: FusedMoEConfig,
     ):
-        from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
-
         super().__init__(
             weight_block_size=None,
             moe=moe,

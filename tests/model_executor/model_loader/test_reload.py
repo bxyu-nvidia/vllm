@@ -59,6 +59,104 @@ def _fp8_reload_unsupported() -> bool:
     return False
 
 
+@torch.inference_mode()
+def test_online_block_fp8_cutlass_reload_preserves_kernel_storage(monkeypatch):
+    """Requantization must update graph-visible scales without replacing the kernel."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.oracle import fp8 as oracle
+    from vllm.model_executor.layers.quantization.online import fp8
+
+    # Exercise the real reload and layout conversion on CPU; only the GPU cast
+    # and kernel construction need substitutes. Each expert contains one block.
+    def quantize(weight, block_size, use_ue8m0):
+        assert block_size == [128, 128] and not use_ue8m0
+        scale = weight.float().abs().amax().reshape(1, 1).clamp_min(1e-12) / 448
+        return (weight.float() / scale).to(torch.float8_e4m3fn), scale
+
+    def make_kernel(**kwargs):
+        return SimpleNamespace(
+            quant_config=kwargs["moe_quant_config"],
+            clamp=torch.full((2,), 7.0),
+        )
+
+    monkeypatch.setattr(fp8, "per_block_cast_to_fp8", quantize)
+    monkeypatch.setattr(fp8.current_platform, "fp8_dtype", lambda: torch.float8_e4m3fn)
+    monkeypatch.setattr(oracle, "make_fp8_moe_kernel", make_kernel)
+    layer = torch.nn.Module()
+    layer.moe_config = SimpleNamespace(
+        hidden_dim_unpadded=128,
+        intermediate_size_per_partition_unpadded=128,
+        is_act_and_mul=False,
+        w13_num_shards=1,
+    )
+    layer.activation = MoEActivation.RELU2_CLAMP_NO_MUL
+    layer.local_num_experts = 2
+    layer._expert_routing_tables = lambda: None
+    layer.w13_input_scale = layer.w2_input_scale = None
+    checkpoint = {
+        "w13_weight": torch.linspace(-1, 2, 2 * 128 * 128).reshape(2, 128, 128),
+        "w2_weight": torch.linspace(-2, 1, 2 * 128 * 128).reshape(2, 128, 128),
+    }
+    checkpoint = {name: value.bfloat16() for name, value in checkpoint.items()}
+    for name, value in checkpoint.items():
+        layer.register_parameter(name, torch.nn.Parameter(value.clone(), False))
+    method = object.__new__(fp8.Fp8PerBlockOnlineMoEMethod)
+    method.moe = layer.moe_config
+    method.weight_block_size = [128, 128]
+    method.weight_scale_name = "weight_scale_inv"
+    method.fp8_backend = oracle.Fp8MoeBackend.FLASHINFER_CUTLASS
+    method.experts_cls = object
+    method.moe_kernel = method.moe_quant_config = None
+    layer.quant_method = method
+    layer.quant_config = SimpleNamespace(online_quantization_config=None)
+    record_metadata_for_reloading(layer)
+    method.process_weights_after_loading(layer)
+    kernel = method.moe_kernel
+    quant_config = method.moe_quant_config
+    pointers = {name: value.data_ptr() for name, value in layer.named_parameters()}
+    clamp_pointer = kernel.clamp.data_ptr()
+    previous_scales = layer.w13_weight_scale_inv.clone()
+    for multiplier, offset in ((0.6, 0.3), (1.3, -0.2)):
+        initialize_layerwise_reload(layer)
+        updated = {
+            name: value * multiplier + offset for name, value in checkpoint.items()
+        }
+        for name, value in updated.items():
+            param = getattr(layer, name)
+            param.weight_loader(param, value)
+        finalize_layerwise_reload(layer, SimpleNamespace(dtype=torch.bfloat16))
+        # Check before the receiver hook too: ordinary vLLM reload must be safe.
+        assert method.moe_kernel is kernel
+        assert method.moe_quant_config is quant_config
+        assert quant_config._w1.scale is layer.w13_weight_scale_inv
+        assert quant_config._w2.scale is layer.w2_weight_scale_inv
+        method.finalize_weight_reload(layer)
+        assert kernel.quant_config is quant_config
+        assert kernel.clamp.data_ptr() == clamp_pointer
+        assert pointers == {
+            name: value.data_ptr() for name, value in layer.named_parameters()
+        }
+        assert not torch.equal(previous_scales, layer.w13_weight_scale_inv)
+        for name, value in updated.items():
+            actual = getattr(layer, name).float()
+            scales = getattr(layer, name + "_scale_inv")
+            for expert in range(2):
+                expected, expected_scale = quantize(value[expert], [128, 128], False)
+                torch.testing.assert_close(
+                    actual[expert], expected.float(), atol=0, rtol=0
+                )
+                torch.testing.assert_close(
+                    scales[expert], expected_scale, atol=0, rtol=0
+                )
+                torch.testing.assert_close(
+                    actual[expert] * scales[expert],
+                    value[expert].float(),
+                    atol=0.15,
+                    rtol=0.05,
+                )
+        previous_scales = layer.w13_weight_scale_inv.clone()
+
+
 class _AliasedBufferLayer(torch.nn.Module):
     def __init__(self):
         super().__init__()

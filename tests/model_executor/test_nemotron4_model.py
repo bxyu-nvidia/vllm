@@ -3,6 +3,7 @@
 """NT4 checkpoint, online-MoE, target and MTP integration contracts."""
 
 import math
+from pathlib import Path
 
 import pytest
 import torch
@@ -79,7 +80,13 @@ def _config(**overrides):
     return Nemotron4TextConfig(**values)
 
 
-def _save_config(path, config, multimodal=False):
+def _save_config(
+    path: Path,
+    config: Nemotron4TextConfig,
+    multimodal: bool = False,
+    *,
+    moe_quantization: str = "nvfp4_per_token",
+) -> ModelConfig:
     if multimodal:
         config = Nemotron4Config(
             architectures=["Nemotron4ForConditionalGeneration"],
@@ -107,7 +114,7 @@ def _save_config(path, config, multimodal=False):
         skip_tokenizer_init=True,
         enforce_eager=True,
         quantization="online",
-        quantization_config=QuantizationConfigArgs(moe="nvfp4_per_token"),
+        quantization_config=QuantizationConfigArgs(moe=moe_quantization),
     )
 
 
@@ -185,7 +192,9 @@ def test_shortcut_layers_count_their_attention_and_gdp(tmp_path):
     assert model.get_num_layers_by_block_type(ParallelConfig(), "linear_attention") == 2
 
 
-@pytest.mark.parametrize("backend", ["flashinfer_prims", "flashinfer_trtllm"])
+@pytest.mark.parametrize(
+    "backend", ["flashinfer_prims", "flashinfer_trtllm", "flashinfer_cutlass"]
+)
 @pytest.mark.parametrize("bias_space", ["score", "logit"])
 @pytest.mark.parametrize("expert_layout", ["fused", "per_expert"])
 @torch.inference_mode()
@@ -197,7 +206,12 @@ def test_online_moe_loads_checkpoint_weights_and_refits(
         moe_router_bias_space=bias_space,
         moe_use_norm_before_up_proj=False,
     )
-    mc = _save_config(tmp_path, config)
+    block_fp8 = backend == "flashinfer_cutlass"
+    mc = _save_config(
+        tmp_path,
+        config,
+        moe_quantization="fp8_per_block" if block_fp8 else "nvfp4_per_token",
+    )
     vc = VllmConfig(model_config=mc)
     vc.kernel_config.moe_backend = backend
     with (
@@ -232,7 +246,8 @@ def test_online_moe_loads_checkpoint_weights_and_refits(
         loaded = moe.load_weights(checkpoint.items())
         assert "experts.routed_experts.w13_weight" in loaded
         experts.quant_method.process_weights_after_loading(experts)
-        assert experts.w13_weight.dtype == experts.w2_weight.dtype == torch.uint8
+        expected_dtype = torch.float8_e4m3fn if block_fp8 else torch.uint8
+        assert experts.w13_weight.dtype == experts.w2_weight.dtype == expected_dtype
         routed, shared = (
             torch.randn(17, config.hidden_size),
             torch.randn(17, config.hidden_size),
@@ -266,6 +281,9 @@ def test_online_moe_loads_checkpoint_weights_and_refits(
             captured = moe(routed, shared)
         pointers = {name: value.data_ptr() for name, value in moe.named_parameters()}
         capture_pointer = capturer.device_buffer.data_ptr()
+        kernel = experts.quant_method.moe_kernel
+        if block_fp8:
+            clamp_pointer = kernel.fused_experts.gemm1_clamp_limit.data_ptr()
         for scale in (0.6, 1.3):
             initialize_layerwise_reload(moe)
             updated = {name: value * scale for name, value in checkpoint.items()}
@@ -278,6 +296,13 @@ def test_online_moe_loads_checkpoint_weights_and_refits(
             moe.load_weights(updated.items())
             finalize_layerwise_reload(moe, mc)
             experts.quant_method.finalize_weight_reload(experts)
+            if block_fp8:
+                assert experts.quant_method.moe_kernel is kernel
+                assert (
+                    kernel.fused_experts.gemm1_clamp_limit.data_ptr() == clamp_pointer
+                )
+                assert kernel.fused_experts.w1_scale is experts.w13_weight_scale_inv
+                assert kernel.fused_experts.w2_scale is experts.w2_weight_scale_inv
             assert pointers == {
                 name: value.data_ptr() for name, value in moe.named_parameters()
             }
@@ -373,7 +398,9 @@ def _dense_prefill(attention, q, k, v):
     )
 
 
-@pytest.mark.parametrize("backend", ["flashinfer_prims", "flashinfer_trtllm"])
+@pytest.mark.parametrize(
+    "backend", ["flashinfer_prims", "flashinfer_trtllm", "flashinfer_cutlass"]
+)
 @pytest.mark.parametrize("repeated", [False, True])
 @torch.inference_mode()
 def test_mtp_loads_own_blocks_and_refits_captured_decode(
@@ -387,7 +414,13 @@ def test_mtp_loads_own_blocks_and_refits_captured_decode(
     config = _config(
         mtp_use_repeated_layer=repeated, moe_shortcut_disable_mtp=not repeated
     )
-    mc = _save_config(tmp_path, config, multimodal=True)
+    block_fp8 = backend == "flashinfer_cutlass"
+    mc = _save_config(
+        tmp_path,
+        config,
+        multimodal=True,
+        moe_quantization="fp8_per_block" if block_fp8 else "nvfp4_per_token",
+    )
     spec = SpeculativeConfig(
         method="mtp",
         num_speculative_tokens=2,
@@ -455,8 +488,8 @@ def test_mtp_loads_own_blocks_and_refits_captured_decode(
             monkeypatch.setattr(
                 attention.attn, "forward", partial(_dense_prefill, attention)
             )
-            assert (
-                block.block.moe.experts.routed_experts.w13_weight.dtype == torch.uint8
+            assert block.block.moe.experts.routed_experts.w13_weight.dtype == (
+                torch.float8_e4m3fn if block_fp8 else torch.uint8
             )
         tokens = torch.tensor([2, 3, 4], dtype=torch.long)
         hidden = torch.randn(3, 512)
@@ -476,12 +509,20 @@ def test_mtp_loads_own_blocks_and_refits_captured_decode(
         with torch.cuda.graph(graph):
             captured = model(tokens, positions, hidden, spec_step_idx=0)
         pointers = {name: value.data_ptr() for name, value in model.named_parameters()}
+        kernels = [
+            block.block.moe.experts.routed_experts.quant_method.moe_kernel
+            for block in model.model.layers.values()
+        ]
         initialize_layerwise_reload(model)
         model.load_weights((name, value * 0.75) for name, value in checkpoint.items())
         finalize_layerwise_reload(model, mc)
-        for block in model.model.layers.values():
+        for block, kernel in zip(model.model.layers.values(), kernels):
             experts = block.block.moe.experts.routed_experts
             experts.quant_method.finalize_weight_reload(experts)
+            if block_fp8:
+                assert experts.quant_method.moe_kernel is kernel
+                assert kernel.fused_experts.w1_scale is experts.w13_weight_scale_inv
+                assert kernel.fused_experts.w2_scale is experts.w2_weight_scale_inv
         assert pointers == {
             name: value.data_ptr() for name, value in model.named_parameters()
         }
