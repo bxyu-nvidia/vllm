@@ -675,3 +675,136 @@ async fn capture_prompt_too_long_returns_normal_400_and_keeps_serving() {
     }
     engine_task.await.unwrap();
 }
+
+
+struct TemplateFailureBackend(FakeChatBackend, DynChatRenderer);
+
+impl TextBackend for TemplateFailureBackend {
+    fn tokenizer(&self) -> DynTokenizer {
+        self.0.tokenizer()
+    }
+
+    fn model_id(&self) -> &str {
+        self.0.model_id()
+    }
+}
+
+impl ChatBackend for TemplateFailureBackend {
+    fn chat_renderer(&self) -> DynChatRenderer {
+        self.1.clone()
+    }
+
+    fn new_chat_output_processor(
+        &self,
+        request: &mut ChatRequest,
+        options: NewChatOutputProcessorOptions<'_>,
+    ) -> vllm_chat::Result<DynChatOutputProcessor> {
+        self.0.new_chat_output_processor(request, options)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_render_failure_never_submits_to_engine_and_keeps_serving() {
+    // Load the real HF renderer from local fixtures; no checkpoint or GPU is needed.
+    let model = tempfile::tempdir().unwrap();
+    fs::write(
+        model.path().join("config.json"),
+        r#"{"model_type":"qwen2","vocab_size":2}"#,
+    )
+    .unwrap();
+    fs::write(model.path().join("tokenizer_config.json"), "{}").unwrap();
+    fs::write(
+        model.path().join("tokenizer.json"),
+        r#"{"model":{"type":"WordLevel","vocab":{"[UNK]":0,"hi":1},"unk_token":"[UNK]"}}"#,
+    )
+    .unwrap();
+    let loaded = vllm_chat::load_model_backends(
+        model.path().to_str().unwrap(),
+        vllm_chat::LoadModelBackendsOptions {
+            chat_template: Some(concat!(
+                "{% if messages[0].content == 'fuel' %}",
+                "{% for i in range(1000) %}{% for j in range(1000) %}{{ i }}{% endfor %}{% endfor %}",
+                "{% elif messages[0].content == 'undefined' %}{{ unknown_function() }}",
+                "{% else %}{{ messages[0].content }}{% endif %}"
+            ).into()),
+            chat_template_content_format: vllm_chat::ChatTemplateContentFormatOption::String,
+            ..Default::default()
+        },
+    ).await.unwrap();
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-template-rejection",
+        vec![(
+            bytes_to_token_ids(b"ok"),
+            Some(EngineCoreFinishReason::Length),
+        )],
+        |request| {
+            // The first ADD must be the healthy request, not either failed render.
+            assert_eq!(request.prompt_token_ids, Some(bytes_to_token_ids(b"hi")));
+        },
+        Arc::new(TemplateFailureBackend(
+            FakeChatBackend::new(),
+            loaded.chat_backend.chat_renderer(),
+        )),
+    )
+    .await;
+    let chat = chat.with_prefix_token_alignment(true);
+    let mut app = build_router(Arc::new(AppState::new(
+        vec!["Qwen/Qwen1.5-0.5B-Chat".into()],
+        chat,
+    )));
+    for (content, diagnostic) in [
+        ("fuel", Some("engine ran out of fuel")),
+        ("undefined", Some("unknown function")),
+        ("hi", None),
+    ] {
+        let mut body = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": 2,
+        });
+        if diagnostic.is_some() {
+            body["nemo_rl_capture"] = json!({
+                "version": 1, "admission": {"prev_len": 0},
+                "weight_version": 0, "phase": "prefill",
+                "top_logprobs": 0, "routed_experts": false,
+            });
+        }
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            app.call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("request completes without engine cleanup")
+        .unwrap();
+        if let Some(diagnostic) = diagnostic {
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                response.headers()["x-vllm-capture-error"],
+                "template_render_error"
+            );
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], "template_render_error");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(diagnostic),
+                "expected {diagnostic}: {body}"
+            );
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["choices"][0]["message"]["content"], "ok");
+        }
+    }
+    engine_task.finish().await;
+}

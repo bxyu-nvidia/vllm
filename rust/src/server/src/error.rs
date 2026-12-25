@@ -28,6 +28,8 @@ pub enum ApiError {
     ServerError { message: String },
     /// The engine rejected capture preparation before any model execution.
     CaptureParentMissing,
+    /// Rendering failed before any request was submitted to the engine.
+    TemplateRenderError { message: String },
 }
 
 impl ApiError {
@@ -37,9 +39,9 @@ impl ApiError {
             Self::InvalidRequest { .. } => StatusCode::BAD_REQUEST,
             Self::ModelNotFound { .. } => StatusCode::NOT_FOUND,
             Self::Conflict { .. } => StatusCode::CONFLICT,
-            Self::ServerError { .. } | Self::CaptureParentMissing => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::ServerError { .. }
+            | Self::CaptureParentMissing
+            | Self::TemplateRenderError { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Self::JsonParseError { .. } => StatusCode::BAD_REQUEST,
         }
     }
@@ -65,6 +67,12 @@ impl ApiError {
                 error_type: "server_error".into(),
                 param: None,
                 code: Some("capture_parent_missing".into()),
+            },
+            Self::TemplateRenderError { message } => ErrorDetail {
+                message: message.clone(),
+                error_type: "server_error".into(),
+                param: None,
+                code: Some("template_render_error".into()),
             },
             Self::ServerError { message } => ErrorDetail {
                 message: message.clone(),
@@ -99,11 +107,13 @@ impl From<JsonRejection> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut response = (self.status_code(), Json(self.to_error_response())).into_response();
-        if matches!(self, Self::CaptureParentMissing) {
-            response.headers_mut().insert(
-                "x-vllm-capture-error",
-                "capture_parent_missing".parse().unwrap(),
-            );
+        let capture_error = match self {
+            Self::CaptureParentMissing => Some("capture_parent_missing"),
+            Self::TemplateRenderError { .. } => Some("template_render_error"),
+            _ => None,
+        };
+        if let Some(code) = capture_error {
+            response.headers_mut().insert("x-vllm-capture-error", code.parse().unwrap());
         }
         response
     }
@@ -125,6 +135,12 @@ pub fn text_submit_error(context: &'static str, error: vllm_text::Error) -> ApiE
 /// Like [`text_submit_error`], for the chat pipeline (which both wraps the
 /// text errors and raises its own prompt-length variant).
 pub fn chat_submit_error(context: &'static str, error: vllm_chat::Error) -> ApiError {
+    // ChatRequestProcessor renders before TextLlm::generate can enqueue work.
+    // Preserve the diagnostic while allowing managed PD admission to distinguish
+    // this rejection from a failure with uncertain engine cleanup.
+    if matches!(error, vllm_chat::Error::ChatTemplate(_)) {
+        return template_render_error!("{}: {}", context, error.to_report_string());
+    }
     if matches!(
         error,
         vllm_chat::Error::Text(vllm_text::Error::CaptureParentMissing)
@@ -241,12 +257,39 @@ mod tests {
     }
 
     #[test]
-    fn chat_template_render_failure_stays_internal() {
-        let error = vllm_chat::Error::ChatTemplate(
-            "failed to render jinja template: unknown function".to_string(),
+    fn chat_template_render_failure_is_typed_and_preserves_diagnostic() {
+        for message in [
+            "failed to render jinja template: unknown function",
+            "failed to render jinja template: engine ran out of fuel (in chat:284)",
+        ] {
+            let api_error = chat_submit_error(
+                "failed to submit chat request",
+                vllm_chat::Error::ChatTemplate(message.into()),
+            );
+            assert_eq!(api_error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = api_error.to_error_response();
+            assert_eq!(body.error.code.as_deref(), Some("template_render_error"));
+            assert!(body.error.message.contains(message));
+            assert!(body.error.message.starts_with("failed to submit chat request:"));
+            assert_eq!(
+                api_error.into_response().headers()["x-vllm-capture-error"],
+                "template_render_error"
+            );
+        }
+    }
+
+    #[test]
+    fn unclassified_server_failure_does_not_advertise_safe_cleanup() {
+        let api_error = chat_submit_error(
+            "failed to submit chat request",
+            vllm_chat::Error::MissingChatTemplate,
         );
-        let api_error = chat_submit_error("failed to submit chat request", error);
         assert_eq!(api_error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            api_error.to_error_response().error.code.as_deref(),
+            Some("server_error")
+        );
+        assert!(!api_error.into_response().headers().contains_key("x-vllm-capture-error"));
     }
 
     #[test]
